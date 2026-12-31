@@ -2,19 +2,23 @@
 
 [Українська](README.md) · **English**
 
-# Steam Pulse · 0.2.4
+# RustGameLauncher
+
+[![Rust](https://img.shields.io/badge/Rust-2024-b7410e?logo=rust&logoColor=white)](https://www.rust-lang.org/) [![egui](https://img.shields.io/badge/UI-egui-2376ab)](https://github.com/emilk/egui) [![Windows 11](https://img.shields.io/badge/Windows-11-1575d3)](https://github.com/TIGERuaLviv/RustGameLauncher/releases/latest)
 
 **See who’s playing, check your progress and launch a game from your desktop.**
 
 Steam widget for Windows 11 · English and Ukrainian · Vertical cards or a horizontal dock
 
-[**Download for Windows 11**](https://github.com/TIGERuaLviv/steam-pulse/releases/latest/download/steam-pulse.exe)　·　[All releases](https://github.com/TIGERuaLviv/steam-pulse/releases)　·　[Getting started](#start)
+[**Download for Windows 11**](https://github.com/TIGERuaLviv/RustGameLauncher/releases/latest/download/steam-pulse.exe)　·　[All releases](https://github.com/TIGERuaLviv/RustGameLauncher/releases)　·　[Getting started](#start)
 
-<img src="media/dock.gif" alt="Steam Pulse dock with a profile, game shortcuts and friends in four accent colors" width="960">
+<img src="media/dock.gif" alt="RustGameLauncher dock with a profile, game shortcuts and friends in four accent colors" width="960">
 
 </div>
 
-> **[Steam Pulse 0.2.4](https://github.com/TIGERuaLviv/steam-pulse/releases/tag/v0.2.4)** restarts automatically after installing updates. When upgrading from 0.2.3 or earlier, exit and reopen the app once after the download finishes.
+**RustGameLauncher** is the new name for Steam Pulse. It is built with **Rust** and **egui**. Release 0.2.4 and the screenshots still show the previous name. The `steam-pulse.exe` filename keeps automatic updates compatible with existing installations.
+
+> **[Steam Pulse 0.2.4](https://github.com/TIGERuaLviv/RustGameLauncher/releases/tag/v0.2.4)** restarts automatically after installing updates. When upgrading from 0.2.3 or earlier, exit and reopen the app once after the download finishes.
 
 ## One library, three layouts
 
@@ -28,8 +32,8 @@ Select a screenshot to see it at full size. These examples show the Ukrainian in
 <a id="start"></a>
 ## Getting started
 
-1. Download **steam-pulse.exe** from [GitHub Releases](https://github.com/TIGERuaLviv/steam-pulse/releases/latest). Save it in a folder you can write to so the app can install updates.
-2. Launch Steam Pulse. Select **English** in settings. You can explore **Demo Mode** without a key or any requests to Steam.
+1. Download **steam-pulse.exe** from [GitHub Releases](https://github.com/TIGERuaLviv/RustGameLauncher/releases/latest). Save it in a folder you can write to so the app can install updates.
+2. Launch RustGameLauncher. Select **English** in settings. You can explore **Demo Mode** without a key or any requests to Steam.
 3. To connect your account, enter your **SteamID64** and [Steam Web API key](https://steamcommunity.com/dev/apikey) under **Account**. Test the connection and save your settings.
 4. Choose games and shortcuts under **Games**. Enable cards under **Metrics** and drag the ≡ handles to arrange them. Use **Window** to adjust size, style and placement.
 
@@ -48,7 +52,7 @@ Install the Steam client to launch games, open chats and follow Steam links. You
 
 - See the current game, session length, total hours and concurrent player counts when available.
 - Choose recent, most played or pinned games. Search by name or AppID.
-- Fill the **3 × 3 Quick Launch** grid manually or let Steam Pulse pick up to nine games by playtime. Filter for installed games or try **What to play?** for a random pick.
+- Fill the **3 × 3 Quick Launch** grid manually or let RustGameLauncher pick up to nine games by playtime. Filter for installed games or try **What to play?** for a random pick.
 - Check Steam downloads and browse recent local screenshots. Open a screenshot or copy it to the clipboard.
 
 ### Playtime and achievements
@@ -85,7 +89,7 @@ Track wishlist discounts, choose a store region and receive sale alerts. The new
 
 ## Updates and local data
 
-- With automatic updates enabled under **Account**, Steam Pulse checks GitHub Releases on startup. It verifies the downloaded EXE against the separate `steam-pulse.exe.sig` signature. Starting with 0.2.4, the app restarts automatically after it installs a verified update. If Settings is open, the restart waits until you close it. A widget hidden in the tray stays hidden.
+- With automatic updates enabled under **Account**, RustGameLauncher checks GitHub Releases on startup. It verifies the downloaded EXE against the separate `steam-pulse.exe.sig` signature. Starting with 0.2.4, the app restarts automatically after it installs a verified update. If Settings is open, the restart waits until you close it. A widget hidden in the tray stays hidden.
 - The previous executable stays in the app folder as a `.bak` file. Settings and playtime history live separately in your Windows user profile.
 - Windows DPAPI protects the saved API key for your current Windows account. Enter the key again when moving to another computer.
 - History and cached assets stay on your device. Keep your key, profile files and screenshots of the Account tab private.
@@ -93,4 +97,4 @@ Track wishlist discounts, choose a store region and receive sale alerts. The new
 
 ---
 
-Steam Pulse is an independent project. Steam is a trademark of Valve Corporation.
+RustGameLauncher is an independent project. Steam is a trademark of Valve Corporation.

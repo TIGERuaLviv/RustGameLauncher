@@ -2,19 +2,23 @@
 
 **Українська** · [English](README.en.md)
 
-# Steam Pulse · 0.2.4
+# RustGameLauncher
+
+[![Rust](https://img.shields.io/badge/Rust-2024-b7410e?logo=rust&logoColor=white)](https://www.rust-lang.org/) [![egui](https://img.shields.io/badge/UI-egui-2376ab)](https://github.com/emilk/egui) [![Windows 11](https://img.shields.io/badge/Windows-11-1575d3)](https://github.com/TIGERuaLviv/RustGameLauncher/releases/latest)
 
 **Хто вже в грі? Скільки часу ти провів у ній цього тижня? Що запустити сьогодні?**
 
 Віджет Steam для Windows 11 · UA / EN · Вертикальні картки або горизонтальна панель
 
-[**Завантажити для Windows 11**](https://github.com/TIGERuaLviv/steam-pulse/releases/latest/download/steam-pulse.exe)　·　[Усі релізи](https://github.com/TIGERuaLviv/steam-pulse/releases)　·　[Перший запуск](#start)
+[**Завантажити для Windows 11**](https://github.com/TIGERuaLviv/RustGameLauncher/releases/latest/download/steam-pulse.exe)　·　[Усі релізи](https://github.com/TIGERuaLviv/RustGameLauncher/releases)　·　[Перший запуск](#start)
 
 <img src="media/dock.gif" alt="Горизонтальна панель із профілем, іграми й друзями у чотирьох кольорових темах" width="960">
 
 </div>
 
-> **[Steam Pulse 0.2.4](https://github.com/TIGERuaLviv/steam-pulse/releases/tag/v0.2.4)** · Відтепер віджет сам перезапускається після оновлення. Під час переходу з 0.2.3 або старішої версії ще потрібен один ручний перезапуск після завантаження.
+**RustGameLauncher** — нова назва Steam Pulse. Застосунок написано на **Rust** з інтерфейсом **egui**. У випуску 0.2.4 та на знімках екрана ще використовується попередня назва. Файл `steam-pulse.exe` зберігає сумісність з автооновленням.
+
+> **[Steam Pulse 0.2.4](https://github.com/TIGERuaLviv/RustGameLauncher/releases/tag/v0.2.4)** · Відтепер віджет сам перезапускається після оновлення. Під час переходу з 0.2.3 або старішої версії ще потрібен один ручний перезапуск після завантаження.
 
 ## Одна бібліотека, три конфігурації
 
@@ -28,14 +32,14 @@
 <a id="start"></a>
 ## Перший запуск
 
-1. Завантаж **steam-pulse.exe** з [GitHub Releases](https://github.com/TIGERuaLviv/steam-pulse/releases/latest). Збережи його в окремій папці, до якої маєш доступ на запис.
+1. Завантаж **steam-pulse.exe** з [GitHub Releases](https://github.com/TIGERuaLviv/RustGameLauncher/releases/latest). Збережи його в окремій папці, до якої маєш доступ на запис.
 2. Запусти віджет. Для знайомства вибери **деморежим**. Він працює без ключа й без запитів до Steam.
 3. Для свого профілю введи **SteamID64** і [ключ Steam Web API](https://steamcommunity.com/dev/apikey) у налаштуваннях облікового запису. Перевір підключення й збережи зміни.
 4. У **Іграх** вибери бібліотеку та швидкий запуск. У **Метриках** увімкни потрібні картки й перетягни їх за ≡. У вкладці **Вікно** налаштуй розмір, стиль і розташування.
 
 Для запуску ігор, чату й переходів за посиланнями Steam потрібен встановлений клієнт. Видимість друзів, ігор і нагород залежить від [налаштувань приватності Steam](https://steamcommunity.com/my/edit/settings).
 
-## Що вміє Steam Pulse
+## Що вміє RustGameLauncher
 
 ### Друзі та сповіщення
 
@@ -87,10 +91,10 @@
 
 - Ключ Steam Web API захищається через Windows DPAPI для поточного користувача. На іншому комп’ютері його потрібно ввести повторно.
 - Історія та кеш зберігаються локально. Не публікуй файли профілю, ключ або знімки вкладки облікового запису.
-- Якщо в налаштуваннях облікового запису ввімкнено автооновлення, під час запуску Steam Pulse перевіряє GitHub Releases і звіряє завантажений EXE з підписом `steam-pulse.exe.sig`. Починаючи з 0.2.4, після встановлення підписаного оновлення віджет автоматично перезапускається. Якщо відкриті налаштування, він дочекається закриття цього вікна. Згорнутий у трей віджет залишиться згорнутим.
+- Якщо в налаштуваннях облікового запису ввімкнено автооновлення, під час запуску RustGameLauncher перевіряє GitHub Releases і звіряє завантажений EXE з підписом `steam-pulse.exe.sig`. Починаючи з 0.2.4, після встановлення підписаного оновлення віджет автоматично перезапускається. Якщо відкриті налаштування, він дочекається закриття цього вікна. Згорнутий у трей віджет залишиться згорнутим.
 - Попередній EXE зберігається поруч як файл `.bak`. Налаштування й історія ігрового часу зберігаються окремо в профілі користувача Windows.
 - Цей репозиторій містить опис, демонстраційні матеріали та готові збірки. Вихідний код не публікується.
 
 ---
 
-Steam Pulse — незалежний проєкт. Steam є торговельною маркою Valve Corporation.
+RustGameLauncher — незалежний проєкт. Steam є торговельною маркою Valve Corporation.
