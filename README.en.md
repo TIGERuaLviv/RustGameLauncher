@@ -2,7 +2,7 @@
 
 [Українська](README.md) · **English**
 
-# Steam Pulse · 0.2.3
+# Steam Pulse · 0.2.4
 
 **See who’s playing, check your progress and launch a game from your desktop.**
 
@@ -14,7 +14,7 @@ Steam widget for Windows 11 · English and Ukrainian · Vertical cards or a hori
 
 </div>
 
-> **[Steam Pulse 0.2.3](https://github.com/TIGERuaLviv/steam-pulse/releases/tag/v0.2.3)** adds four achievement showcase modes, speeds up game selection for large libraries and reduces the size of the app.
+> **[Steam Pulse 0.2.4](https://github.com/TIGERuaLviv/steam-pulse/releases/tag/v0.2.4)** restarts automatically after installing updates. When upgrading from 0.2.3 or earlier, exit and reopen the app once after the download finishes.
 
 ## One library, three layouts
 
@@ -85,7 +85,7 @@ Track wishlist discounts, choose a store region and receive sale alerts. The new
 
 ## Updates and local data
 
-- With automatic updates enabled under **Account**, Steam Pulse checks GitHub Releases on startup. It verifies the downloaded EXE against the separate `steam-pulse.exe.sig` signature. **Exit the app completely and reopen it** to run the updated version. Hiding it in the tray keeps the current process running.
+- With automatic updates enabled under **Account**, Steam Pulse checks GitHub Releases on startup. It verifies the downloaded EXE against the separate `steam-pulse.exe.sig` signature. Starting with 0.2.4, the app restarts automatically after it installs a verified update. If Settings is open, the restart waits until you close it. A widget hidden in the tray stays hidden.
 - The previous executable stays in the app folder as a `.bak` file. Settings and playtime history live separately in your Windows user profile.
 - Windows DPAPI protects the saved API key for your current Windows account. Enter the key again when moving to another computer.
 - History and cached assets stay on your device. Keep your key, profile files and screenshots of the Account tab private.
