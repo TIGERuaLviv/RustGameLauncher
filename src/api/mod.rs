@@ -180,15 +180,24 @@ pub trait SteamApi: Send + Sync {
     }
 }
 
+type RetryGate = Arc<Mutex<Option<([u8; 32], Instant)>>>;
+
 /// Production HTTP implementation backed by `reqwest` (`rustls-tls` + `gzip`).
 #[derive(Debug, Clone)]
 pub struct HttpSteamApi {
     roster: Arc<Mutex<Option<Roster>>>,
-    retry_at: Arc<Mutex<Option<Instant>>>,
+    retry_at: RetryGate,
     client: Client,
     api_base_url: String,
     store_base_url: String,
     cdn_base_url: String,
+}
+
+fn key_fingerprint(secret: &str) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, secret.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
 }
 
 impl HttpSteamApi {
@@ -269,11 +278,13 @@ impl HttpSteamApi {
         query: &[(&str, &str)],
         secret_to_redact: &str,
     ) -> Result<reqwest::Response, SteamApiError> {
+        let fingerprint = key_fingerprint(secret_to_redact);
         if let Some(wait) = self
             .retry_at
             .lock()
             .unwrap()
-            .and_then(|t| t.checked_duration_since(Instant::now()))
+            .filter(|(stored_fp, _)| *stored_fp == fingerprint)
+            .and_then(|(_, t)| t.checked_duration_since(Instant::now()))
         {
             return Err(SteamApiError::RateLimited {
                 retry_after_secs: Some(wait.as_secs() + 1),
@@ -292,7 +303,12 @@ impl HttpSteamApi {
             let delay = Duration::from_secs(parse_retry_after(&response).unwrap_or(60).max(1));
             if let Some(t) = Instant::now().checked_add(delay) {
                 let mut gate = self.retry_at.lock().unwrap();
-                *gate = (*gate).max(Some(t));
+                *gate = match *gate {
+                    Some((stored_fp, existing)) if stored_fp == fingerprint => {
+                        Some((fingerprint, existing.max(t)))
+                    }
+                    _ => Some((fingerprint, t)),
+                };
             }
         }
         Ok(response)

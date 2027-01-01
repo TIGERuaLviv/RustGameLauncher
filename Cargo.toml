@@ -54,7 +54,6 @@ dirs = "7.0"
 open = { version = "5.4", features = ["shellexecute-on-windows"] }
 tray-icon = { version = "0.29", default-features = false, features = ["ksni"] }
 
-window-vibrancy = "0.9"
 raw-window-handle = "0.6"
 
 thiserror = "2.0"
@@ -62,6 +61,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+window-vibrancy = "0.9"
 winreg = "0.56"
 windows = { version = "0.62.2", features = [
     "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Variant",

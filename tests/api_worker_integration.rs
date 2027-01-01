@@ -927,3 +927,129 @@ async fn presence_changes_while_profile_is_still_loading() {
     assert_eq!(changes, [0, 1]);
     assert!(start.elapsed() >= Duration::from_secs(3));
 }
+
+#[tokio::test]
+async fn rate_limit_is_scoped_to_api_key() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ISteamUser/GetFriendList/v1/"))
+        .and(query_param("key", TEST_KEY))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "60"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ISteamUser/GetFriendList/v1/"))
+        .and(query_param("key", "DIFFERENT_KEY_1234567890"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"friendslist":{"friends":[]}})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ISteamUser/GetPlayerSummaries/v2/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"response":{"players":[]}})),
+        )
+        .mount(&server)
+        .await;
+
+    let api = HttpSteamApi::with_base_urls(server.uri(), server.uri(), server.uri()).unwrap();
+    assert!(matches!(
+        api.fetch_friends(TEST_KEY, TEST_SID).await,
+        Err(SteamApiError::RateLimited {
+            retry_after_secs: Some(60)
+        })
+    ));
+    // Old key stays paused without hitting the server again.
+    assert!(matches!(
+        api.fetch_friends(TEST_KEY, TEST_SID).await,
+        Err(SteamApiError::RateLimited { .. })
+    ));
+    // Switching to a new key proceeds immediately.
+    let res = api
+        .fetch_friends("DIFFERENT_KEY_1234567890", TEST_SID)
+        .await
+        .unwrap();
+    assert!(matches!(res, FriendsListState::Loaded { total_online: 0, .. }));
+}
+
+#[tokio::test]
+async fn presence_pauses_when_hidden_without_notifications_and_wakes_on_show() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use steam_pulse::worker::{WorkerHandle, WorkerToUiEvent};
+
+    let tmp = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    let fid = "76561198000000000";
+    Mock::given(path("/ISteamUser/GetFriendList/v1/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"friendslist":{"friends":[{"steamid":fid}]}})),
+        )
+        .mount(&server)
+        .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    Mock::given(path("/ISteamUser/GetPlayerSummaries/v2/"))
+        .and(query_param("steamids", fid))
+        .respond_with(move |_: &wiremock::Request| {
+            let status = usize::from(calls_c.fetch_add(1, Ordering::Relaxed) > 0);
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "response": { "players": [{ "steamid": fid, "personaname": "Friend", "personastate": status }] }
+            }))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(path("/ISteamUser/GetPlayerSummaries/v2/"))
+        .and(query_param("steamids", TEST_SID.to_string()))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let api = HttpSteamApi::with_base_urls(server.uri(), server.uri(), server.uri()).unwrap();
+    let mut cfg = test_config(TEST_SID);
+    cfg.notify_enabled = false;
+    cfg.steam_install_path_override = tmp.path().to_string_lossy().into_owned();
+    let worker = WorkerHandle::spawn(
+        cfg,
+        tmp.path().join("test.db"),
+        Arc::new(api),
+        Arc::new(|| {}),
+    )
+    .unwrap();
+
+    // Wait for initial visible poll.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while calls.load(Ordering::Relaxed) < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Hide to tray with notifications disabled -> polling pauses past the normal 3s interval.
+    worker.set_visible(false);
+    tokio::time::sleep(Duration::from_millis(3600)).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    // Returning to foreground immediately wakes presence polling and fetches updated state.
+    worker.set_visible(true);
+    let mut saw_online = false;
+    let wake_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !saw_online && tokio::time::Instant::now() < wake_deadline {
+        for event in worker.drain_events() {
+            if let WorkerToUiEvent::FriendsUpdated(FriendsListState::Loaded {
+                total_online: 1, ..
+            }) = event
+            {
+                saw_online = true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    worker.cancel();
+    assert!(saw_online, "expected immediate foreground presence refresh");
+}

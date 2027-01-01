@@ -1275,25 +1275,34 @@ fn render_metrics_tab(ui: &mut egui::Ui, draft: &mut SettingsDraft, text: &'stat
                 "Monthly and annual playtime"
             },
             |ui| {
+                use chrono::Datelike;
                 ui.small(if uk {
                     "За локальними записами віджета"
                 } else {
                     "Based on local tracking"
                 });
-                for (title, values) in [
+                let anchor = history
+                    .heatmap_28_days
+                    .last()
+                    .map(|d| d.date)
+                    .unwrap_or_else(|| chrono::Local::now().date_naive());
+                let daily_30 = &history.daily[1..];
+                for (is_monthly, title, values) in [
                     (
+                        false,
                         if uk {
-                            "Поточний місяць"
+                            "Останні 30 днів"
                         } else {
-                            "This month"
+                            "Last 30 days"
                         },
-                        history.daily.as_slice(),
+                        daily_30,
                     ),
                     (
+                        true,
                         if uk {
-                            "Поточний рік"
+                            "Останні 12 місяців"
                         } else {
-                            "This year"
+                            "Last 12 months"
                         },
                         history.monthly.as_slice(),
                     ),
@@ -1319,9 +1328,22 @@ fn render_metrics_tab(ui: &mut egui::Ui, draft: &mut SettingsDraft, text: &'stat
                             .hover_pos()
                             .is_some_and(|p| p.x >= x && p.x < x + w)
                         {
+                            let label = if is_monthly {
+                                let total_months =
+                                    anchor.year() * 12 + anchor.month0() as i32 - (11 - i as i32);
+                                format!(
+                                    "{:04}-{:02}",
+                                    total_months.div_euclid(12),
+                                    total_months.rem_euclid(12) + 1
+                                )
+                            } else {
+                                let offset = (values.len() - 1 - i) as i64;
+                                (anchor - chrono::Duration::days(offset))
+                                    .format("%Y-%m-%d")
+                                    .to_string()
+                            };
                             response.clone().on_hover_text(format!(
-                                "{} · {} h {:02} min",
-                                i + 1,
+                                "{label} · {} h {:02} min",
                                 v / 60,
                                 v % 60
                             ));

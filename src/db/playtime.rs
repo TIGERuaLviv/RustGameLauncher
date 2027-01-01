@@ -631,11 +631,19 @@ impl PulseDb {
             while let Some(row) = rows.next()? {
                 let date_str: String = row.get(0)?;
                 if let Ok(d) = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d") {
-                    if d.year() == today_local.year() && d <= today_local {
-                        let mins: u32 = row.get(1)?;
-                        monthly[d.month0() as usize] += mins;
-                        if d.month() == today_local.month() {
-                            daily[d.day0() as usize] = mins;
+                    if d <= today_local {
+                        let mins_i64: i64 = row.get(1)?;
+                        let mins = mins_i64.max(0).min(i64::from(u32::MAX)) as u32;
+                        let days_ago = today_local.signed_duration_since(d).num_days();
+                        if (0..=30).contains(&days_ago) {
+                            let idx = 30 - days_ago as usize;
+                            daily[idx] = daily[idx].saturating_add(mins);
+                        }
+                        let months_ago = (today_local.year() - d.year()) * 12
+                            + (today_local.month() as i32 - d.month() as i32);
+                        if (0..=11).contains(&months_ago) {
+                            let idx = 11 - months_ago as usize;
+                            monthly[idx] = monthly[idx].saturating_add(mins);
                         }
                     }
                     active_dates.push(d);
@@ -1615,8 +1623,12 @@ mod tests {
         seed_day_minutes(&mut db, SID_A, today, 30);
 
         let a = db.query_playtime_analytics(SID_A, today).unwrap();
-        assert_eq!(a.daily[today.day0() as usize], 30);
-        assert!(a.monthly[today.month0() as usize] >= 30);
+        assert_eq!(a.daily[30], 30);
+        assert_eq!(a.daily[24], 120);
+        assert_eq!(a.daily[3], 45);
+        assert_eq!(a.daily[2], 99);
+        assert!(a.monthly[11] >= 30);
+        assert_eq!(a.monthly[10], 144); // Nov 29 (99) + Nov 30 (45)
         assert_eq!(a.heatmap_28_days.len(), 28);
         assert_eq!(a.heatmap_28_days[0].date, today - Days::new(27));
         assert_eq!(a.heatmap_28_days[0].minutes, 45);
@@ -1624,6 +1636,30 @@ mod tests {
         assert_eq!(a.heatmap_28_days[27].minutes, 30);
         assert_eq!(a.prev_week_mins, 150);
         assert_eq!(a.this_week_mins, 150);
+    }
+
+    #[test]
+    fn analytics_rolling_30d_and_12m_survive_new_year_boundary() {
+        let mut db = PulseDb::open_in_memory().unwrap();
+        let today = date(2027, 1, 1);
+
+        seed_day_minutes(&mut db, SID_A, date(2027, 1, 1), 20);
+        seed_day_minutes(&mut db, SID_A, date(2026, 12, 31), 50);
+        seed_day_minutes(&mut db, SID_A, date(2026, 12, 2), 15); // 30 days ago -> daily[0]
+        seed_day_minutes(&mut db, SID_A, date(2026, 12, 1), 40); // 31 days ago -> excluded from daily
+        seed_day_minutes(&mut db, SID_A, date(2026, 2, 15), 80); // 11 months ago -> monthly[0]
+        seed_day_minutes(&mut db, SID_A, date(2026, 1, 31), 99); // 12 months ago -> excluded from monthly
+
+        let a = db.query_playtime_analytics(SID_A, today).unwrap();
+        assert_eq!(a.daily[30], 20);
+        assert_eq!(a.daily[29], 50);
+        assert_eq!(a.daily[0], 15);
+        assert_eq!(a.daily.iter().sum::<u32>(), 85);
+
+        assert_eq!(a.monthly[11], 20); // 2027-01
+        assert_eq!(a.monthly[10], 105); // 2026-12 (50 + 15 + 40)
+        assert_eq!(a.monthly[0], 80); // 2026-02
+        assert_eq!(a.monthly.iter().sum::<u32>(), 205);
     }
 
     #[test]

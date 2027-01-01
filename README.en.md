@@ -4,7 +4,7 @@
 
 # RustGameLauncher
 
-[![Rust](https://img.shields.io/badge/Rust-2024-b7410e?logo=rust&logoColor=white)](https://www.rust-lang.org/) [![egui](https://img.shields.io/badge/UI-egui-2376ab)](https://github.com/emilk/egui) [![Windows 11](https://img.shields.io/badge/Windows-11-1575d3)](https://github.com/TIGERuaLviv/RustGameLauncher/releases/latest)
+[![CI](https://github.com/TIGERuaLviv/RustGameLauncher/actions/workflows/ci.yml/badge.svg)](https://github.com/TIGERuaLviv/RustGameLauncher/actions/workflows/ci.yml) [![Rust](https://img.shields.io/badge/Rust-2024-b7410e?logo=rust&logoColor=white)](https://www.rust-lang.org/) [![egui](https://img.shields.io/badge/UI-egui-2376ab)](https://github.com/emilk/egui) [![Windows 11](https://img.shields.io/badge/Windows-11-1575d3)](https://github.com/TIGERuaLviv/RustGameLauncher/releases/latest)
 
 **See who’s playing, check your progress and launch a game from your desktop.**
 
@@ -20,7 +20,7 @@ Steam and Epic Games widget for Windows 11 · English and Ukrainian · Vertical 
 
 ### New in 0.2.10
 
-Steam and Epic friends share one list. Enable **Games → Epic Games** to show installed games and opt into automatic connection. Epic must stay signed in and running. The widget reads the Friends panel via Windows accessibility every three seconds. Epic may briefly appear during connection. Click the yellow indicator to retry.
+Steam and Epic friends share one list. Enable **Games → Epic Games** to show installed games and opt into automatic connection. Epic must stay signed in and running. The widget reads the Friends panel via Windows accessibility every five seconds (with cached window handles). Epic may briefly appear during connection. Click the yellow indicator to retry.
 
 **Metrics** combines Steam wishlist discounts with regional Epic giveaways. Claim games on the official store page. Earlier screenshots show the Steam Pulse interface.
 
@@ -50,7 +50,7 @@ Install the Steam client to launch games, open chats and follow Steam links. You
 - Show 3, 5 or 7 friends with avatars, status and game titles. Filter the list to people currently in a game.
 - Choose whether a click opens a chat or a profile. Right-click for more actions.
 - Get Windows notifications when a friend comes online or starts playing. Limit alerts to favorites if you prefer.
-- Friend activity refreshes independently of your profile. The next check normally starts **3 seconds after Steam responds**. Steam delays, private friend lists and API rate limits can extend the wait.
+- Friend activity adapts automatically: **3 seconds** while visible, slower while gaming (**15–30 s**) or hidden in the tray (**20 s** with alerts enabled, paused without them). Steam delays, private friend lists and API rate limits can extend the wait.
 
 ### Library and Quick Launch
 
@@ -74,7 +74,7 @@ Open **Settings → Metrics → Achievements Showcase → Order** to display up 
 
 The showcase also counts tracked games with 100% completion. If Steam provides no global percentages, choose **Latest**.
 
-Compare weeks with the 14-day chart, activity heatmap and streaks. Daily figures are estimates until enough local history is available. Monthly and yearly totals build up from the day tracking starts.
+Compare weeks with the 14-day chart, activity heatmap and streaks. Daily figures are estimates until enough local history is available. Rolling 30-day and 12-month totals build up from the day tracking starts and do not reset on the 1st of the month or January 1.
 
 ### Store and news
 
@@ -94,7 +94,7 @@ Track wishlist discounts, choose a store region and receive sale alerts. The new
 ## Updates and local data
 
 - With automatic updates enabled under **Account**, RustGameLauncher checks GitHub Releases on startup. It verifies the downloaded EXE against the separate `steam-pulse.exe.sig` signature. Starting with 0.2.4, the app restarts automatically after it installs a verified update. If Settings is open, the restart waits until you close it. A widget hidden in the tray stays hidden.
-- The previous executable stays in the app folder as a `.bak` file. Settings and playtime history live separately in your Windows user profile.
+- Only the newest `.bak` backup is kept alongside the executable; older `.bak` and stale `.pending` files are cleaned up on startup. Settings and playtime history live separately in your Windows user profile.
 - Windows DPAPI protects the saved API key for your current Windows account. Enter the key again when moving to another computer.
 - History and cached assets stay on your device. Keep your key, profile files and screenshots of the Account tab private.
 

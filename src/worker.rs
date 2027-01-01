@@ -133,10 +133,18 @@ struct WorkerSyncState {
     notified_deal_app_ids: HashSet<u32>,
 }
 
+#[derive(Clone)]
+pub(super) struct WorkerSignals {
+    visible: Arc<std::sync::atomic::AtomicBool>,
+    gaming: Arc<std::sync::atomic::AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
+}
+
 /// Owns the dedicated multi-thread Tokio runtime and communication channels.
 pub struct WorkerHandle {
     config_tx: watch::Sender<AppConfig>,
     pub visible: Arc<std::sync::atomic::AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
     cmd_tx: tokio_mpsc::UnboundedSender<UiToWorkerCmd>,
     event_rx: mpsc::Receiver<WorkerToUiEvent>,
     runtime: Option<tokio::runtime::Runtime>,
@@ -163,11 +171,18 @@ impl WorkerHandle {
 
         let (config_tx, config_rx) = watch::channel(initial_config.clone());
         let (friends_tx, friends_rx) = watch::channel(None);
-        let visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let signals = WorkerSignals {
+            visible: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            gaming: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            wake: Arc::new(tokio::sync::Notify::new()),
+        };
+        let visible = Arc::clone(&signals.visible);
+        let wake = Arc::clone(&signals.wake);
         runtime.spawn(presence::poll(
             config_rx,
             friends_tx,
             api.clone(),
+            signals.clone(),
             event_tx.clone(),
             repaint_cb.clone(),
         ));
@@ -177,7 +192,7 @@ impl WorkerHandle {
             api,
             cmd_rx,
             friends_rx,
-            visible.clone(),
+            signals,
             (event_tx, repaint_cb),
         ));
 
@@ -185,9 +200,25 @@ impl WorkerHandle {
             cmd_tx,
             config_tx,
             visible,
+            wake,
             event_rx,
             runtime: Some(runtime),
         })
+    }
+
+    /// Updates widget visibility and wakes background presence polling when returning to foreground.
+    pub fn set_visible(&self, visible: bool) {
+        let was_visible = self
+            .visible
+            .swap(visible, std::sync::atomic::Ordering::Relaxed);
+        if visible && !was_visible {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Returns a handle to the worker's shared Tokio runtime, if still running.
+    pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime.as_ref().map(|rt| rt.handle().clone())
     }
 
     /// Sends a command to the background worker without blocking the UI thread.
@@ -249,13 +280,28 @@ fn make_live_interval(secs: u32) -> tokio::time::Interval {
     interval
 }
 
+fn sync_gaming_flag(signals: &WorkerSignals, sync_state: &WorkerSyncState) {
+    let is_gaming = sync_state.cached_local_steam.running_app_id.is_some()
+        || sync_state
+            .last_dashboard
+            .as_ref()
+            .and_then(|d| d.profile.current_game_id)
+            .is_some();
+    let was_gaming = signals
+        .gaming
+        .swap(is_gaming, std::sync::atomic::Ordering::Relaxed);
+    if !is_gaming && was_gaming {
+        signals.wake.notify_one();
+    }
+}
+
 async fn run_worker_loop(
     mut cfg: AppConfig,
     db_path: PathBuf,
     api: Arc<dyn SteamApi>,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<UiToWorkerCmd>,
     friends_rx: watch::Receiver<Option<FriendsListState>>,
-    visible: Arc<std::sync::atomic::AtomicBool>,
+    signals: WorkerSignals,
     events: (mpsc::Sender<WorkerToUiEvent>, RepaintCallback),
 ) {
     let (event_tx, repaint_cb) = events;
@@ -282,13 +328,14 @@ async fn run_worker_loop(
 
     // Perform an immediate local Steam scan so installed badges/downloads/disks appear instantly.
     scan_and_emit_local_steam(&cfg, &mut sync_state, &event_tx, &repaint_cb).await;
+    sync_gaming_flag(&signals, &sync_state);
 
     let mut files = tokio::time::interval(Duration::from_secs(8));
     files.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _=files.tick()=>{
-                let foreground=visible.load(std::sync::atomic::Ordering::Relaxed);
+                let foreground=signals.visible.load(std::sync::atomic::Ordering::Relaxed);
                 let local=&mut sync_state.cached_local_steam;
                 let interval=if foreground && !local.active_downloads.is_empty(){8}else{300};
                 if sync_state.last_scan.is_none_or(|t| t.elapsed()>=Duration::from_secs(interval))
@@ -301,11 +348,12 @@ async fn run_worker_loop(
                         emit(&event_tx,&repaint_cb,WorkerToUiEvent::LocalSteamUpdated(Box::new(local.clone())));
                     }
                 }
+                sync_gaming_flag(&signals, &sync_state);
             }
             _ = live_interval.tick() => {
-                let gaming=sync_state.cached_local_steam.running_app_id.is_some();
-                if gaming || !visible.load(std::sync::atomic::Ordering::Relaxed) {
-                    let interval=Duration::from_secs(if gaming{40}else{120});
+                let is_gaming = signals.gaming.load(std::sync::atomic::Ordering::Relaxed);
+                if is_gaming || !signals.visible.load(std::sync::atomic::Ordering::Relaxed) {
+                    let interval=Duration::from_secs(if is_gaming{40}else{120});
                     if last_background.is_some_and(|t| t.elapsed()<interval) {continue;}
                     last_background=Some(Instant::now());
                 }
@@ -337,6 +385,7 @@ async fn run_worker_loop(
                     )
                     .await;
                 }
+                sync_gaming_flag(&signals, &sync_state);
             }
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
@@ -413,6 +462,7 @@ async fn run_worker_loop(
                         if local_changed {
                             scan_and_emit_local_steam(&cfg, &mut sync_state, &event_tx, &repaint_cb)
                                 .await;
+                            sync_gaming_flag(&signals, &sync_state);
                         }
 
                         if cfg.is_configured()
@@ -431,6 +481,9 @@ async fn run_worker_loop(
                                 false,
                             )
                             .await;
+                            sync_gaming_flag(&signals, &sync_state);
+                        } else if creds_changed {
+                            sync_gaming_flag(&signals, &sync_state);
                         }
                     }
                     UiToWorkerCmd::RefreshNow => {
@@ -452,6 +505,7 @@ async fn run_worker_loop(
                             )
                             .await;
                         }
+                        sync_gaming_flag(&signals, &sync_state);
                     }
                     UiToWorkerCmd::TestConnection { api_key, steam_id64 } => {
                         let res = api.fetch_profile(api_key.trim(), steam_id64).await;

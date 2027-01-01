@@ -454,13 +454,22 @@ pub fn demo_dashboard_data() -> DashboardData {
                 });
             }
             heatmap_28_days.extend(days);
+            let mut daily = [0_u32; 31];
+            for (idx, pt) in heatmap_28_days.iter().enumerate() {
+                daily[3 + idx] = pt.minutes;
+            }
+            let recent_sum: u32 = heatmap_28_days.iter().map(|d| d.minutes).sum();
+            let monthly = [
+                1800, 1440, 2100, 1650, 1920, 2400, 1500, 1740, 2280, 1980, 2160, recent_sum,
+            ];
             PlaytimeAnalytics {
+                monthly,
+                daily,
                 current_streak_days: 6,
                 longest_streak_days: 14,
                 this_week_mins: 564,
                 prev_week_mins: 918,
                 heatmap_28_days,
-                ..Default::default()
             }
         },
     }

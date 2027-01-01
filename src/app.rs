@@ -385,9 +385,7 @@ impl SteamPulseApp {
         let Some(worker) = &self.worker else {
             return;
         };
-        worker
-            .visible
-            .store(self.window_visible, std::sync::atomic::Ordering::Relaxed);
+        worker.set_visible(self.window_visible);
         let lang = self.ui_state.config.language;
         if self.ui_state.settings_open {
             let last = self
@@ -1103,8 +1101,15 @@ impl eframe::App for SteamPulseApp {
             let cfg = &self.ui_state.config;
             let region = (cfg.show_wishlist_deals && !self.ui_state.demo_mode)
                 .then(|| cfg.store_region.cc());
-            self.giveaways
-                .update(ctx, region, &mut self.ui_state.giveaways);
+            self.giveaways.update_on(
+                self.worker
+                    .as_ref()
+                    .and_then(WorkerHandle::runtime_handle)
+                    .as_ref(),
+                ctx,
+                region,
+                &mut self.ui_state.giveaways,
+            );
         }
         self.ui_state.epic_presence = self.epic_monitor.update(
             ctx,
