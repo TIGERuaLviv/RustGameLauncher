@@ -8,7 +8,7 @@
 
 **See who’s playing, check your progress and launch a game from your desktop.**
 
-Steam widget for Windows 11 · English and Ukrainian · Vertical cards or a horizontal dock
+Steam and Epic Games widget for Windows 11 · English and Ukrainian · Vertical cards or a horizontal dock
 
 [**Download for Windows 11**](https://github.com/TIGERuaLviv/RustGameLauncher/releases/latest/download/steam-pulse.exe)　·　[All releases](https://github.com/TIGERuaLviv/RustGameLauncher/releases)　·　[Getting started](#start)
 
@@ -16,9 +16,13 @@ Steam widget for Windows 11 · English and Ukrainian · Vertical cards or a hori
 
 </div>
 
-**RustGameLauncher** is the new name for Steam Pulse. It is built with **Rust** and **egui**. Release 0.2.4 and the screenshots still show the previous name. The `steam-pulse.exe` filename keeps automatic updates compatible with existing installations.
+**RustGameLauncher** · [Rust](src) · [MIT](LICENSE) · [v0.2.10](https://github.com/TIGERuaLviv/RustGameLauncher/releases/tag/v0.2.10)
 
-> **[Steam Pulse 0.2.4](https://github.com/TIGERuaLviv/RustGameLauncher/releases/tag/v0.2.4)** restarts automatically after installing updates. When upgrading from 0.2.3 or earlier, exit and reopen the app once after the download finishes.
+### New in 0.2.10
+
+Steam and Epic friends share one list. Enable **Games → Epic Games** to show installed games and opt into automatic connection. Epic must stay signed in and running. The widget reads the Friends panel via Windows accessibility every three seconds. Epic may briefly appear during connection. Click the yellow indicator to retry.
+
+**Metrics** combines Steam wishlist discounts with regional Epic giveaways. Claim games on the official store page. Earlier screenshots show the Steam Pulse interface.
 
 ## One library, three layouts
 
@@ -51,8 +55,8 @@ Install the Steam client to launch games, open chats and follow Steam links. You
 ### Library and Quick Launch
 
 - See the current game, session length, total hours and concurrent player counts when available.
-- Choose recent, most played or pinned games. Search by name or AppID.
-- Fill the **3 × 3 Quick Launch** grid manually or let RustGameLauncher pick up to nine games by playtime. Filter for installed games or try **What to play?** for a random pick.
+- Choose recent, most played or pinned games. Search by name.
+- **Quick Launch** supports 3, 5, 7, 9, 10 or 12 slots. Search Steam and installed Epic games by name.
 - Check Steam downloads and browse recent local screenshots. Open a screenshot or copy it to the clipboard.
 
 ### Playtime and achievements
@@ -93,7 +97,20 @@ Track wishlist discounts, choose a store region and receive sale alerts. The new
 - The previous executable stays in the app folder as a `.bak` file. Settings and playtime history live separately in your Windows user profile.
 - Windows DPAPI protects the saved API key for your current Windows account. Enter the key again when moving to another computer.
 - History and cached assets stay on your device. Keep your key, profile files and screenshots of the Account tab private.
-- This repository hosts documentation, screenshots and release binaries. The application source code is private.
+
+## Build from source
+
+Windows 11, Rust 1.95+ (MSVC), Visual Studio C++ Build Tools and Windows SDK.
+
+```powershell
+git clone https://github.com/TIGERuaLviv/RustGameLauncher.git
+cd RustGameLauncher
+cargo test --locked
+cargo build --release --locked
+.\target\release\steam-pulse.exe --demo
+```
+
+The repository includes only the public update verification key. Local builds are unsigned.
 
 ---
 

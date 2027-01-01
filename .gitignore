@@ -1,0 +1,27 @@
+# Rust build artifacts
+/target/
+/e2e_tests/target/
+**/*.rs.bk
+
+# Local runtime config, SQLite DBs, and secrets
+config.toml
+steam_pulse.db
+steam_pulse.db-wal
+steam_pulse.db-shm
+.env
+.env.*
+*.env
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+
+/release/
+*.pfx
+*.key
+*.pem
+*.log
