@@ -82,13 +82,36 @@ fn parse(data: &Value, now: i64) -> Option<Vec<Giveaway>> {
     Some(out)
 }
 
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn shared_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .https_only(true)
+                .timeout(Duration::from_secs(12))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+async fn read_bounded(response: &mut reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(bytes)
+}
+
 async fn fetch(country: &str) -> Option<Vec<Giveaway>> {
     let cc = country.to_ascii_uppercase();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .ok()?;
-    let response = client
+    let client = shared_client()?;
+    let mut response = client
         .get("https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions")
         .query(&[
             ("locale", "en-US"),
@@ -100,7 +123,9 @@ async fn fetch(country: &str) -> Option<Vec<Giveaway>> {
         .ok()?
         .error_for_status()
         .ok()?;
-    parse(&response.json().await.ok()?, chrono::Utc::now().timestamp())
+    let bytes = read_bounded(&mut response, MAX_RESPONSE_BYTES).await?;
+    let json: Value = serde_json::from_slice(&bytes).ok()?;
+    parse(&json, chrono::Utc::now().timestamp())
 }
 
 #[derive(Default)]
@@ -112,6 +137,16 @@ pub struct Feed {
 impl Feed {
     pub fn update(
         &mut self,
+        ctx: &egui::Context,
+        region: Option<&'static str>,
+        games: &mut Vec<Giveaway>,
+    ) {
+        self.update_on(None, ctx, region, games);
+    }
+
+    pub fn update_on(
+        &mut self,
+        runtime: Option<&tokio::runtime::Handle>,
         ctx: &egui::Context,
         region: Option<&'static str>,
         games: &mut Vec<Giveaway>,
@@ -145,15 +180,23 @@ impl Feed {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()
-                .and_then(|rt| rt.block_on(fetch(cc)));
-            let _ = tx.send(result);
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-        });
+        if let Some(handle) = runtime {
+            handle.spawn(async move {
+                let result = fetch(cc).await;
+                let _ = tx.send(result);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            });
+        } else {
+            std::thread::spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .and_then(|rt| rt.block_on(fetch(cc)));
+                let _ = tx.send(result);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            });
+        }
     }
 }
 
@@ -175,6 +218,18 @@ mod tests {
         assert_eq!(parse(&input(&g), t).unwrap()[0].url, FREE_GAMES);
         g["price"]["totalPrice"]["discountPrice"] = json!(100);
         assert!(parse(&input(&g), t).unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn oversized_response_is_rejected() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 2048]))
+            .mount(&server)
+            .await;
+        let mut resp = reqwest::get(server.uri()).await.unwrap();
+        assert!(read_bounded(&mut resp, 1024).await.is_none());
+        let mut resp_ok = reqwest::get(server.uri()).await.unwrap();
+        assert_eq!(read_bounded(&mut resp_ok, 2048).await.unwrap().len(), 2048);
     }
     #[tokio::test]
     #[ignore = "live regional catalog"]

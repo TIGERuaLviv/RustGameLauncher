@@ -23,8 +23,9 @@ pub enum Snapshot {
 
 impl Contact {
     pub fn playing(&self) -> bool {
+        let status = self.status.trim().to_lowercase();
         !matches!(
-            self.status.to_lowercase().as_str(),
+            status.as_str(),
             "online"
                 | "у мережі"
                 | "в мережі"
@@ -33,11 +34,40 @@ impl Contact {
                 | "відійшла"
                 | "available"
                 | "in launcher"
+                | "in epic games launcher"
                 | "epic games launcher"
+                | "do not disturb"
+                | "dnd"
+                | "busy"
+                | "invisible"
+                | "appear offline"
+                | "idle"
+                | "snooze"
+                | "доступний"
+                | "доступна"
+                | "не турбувати"
+                | "зайнятий"
+                | "зайнята"
+                | "невидимий"
+                | "невидима"
+                | "у лаунчері"
+                | "в лаунчері"
+                | "dostępny"
+                | "zaraz wracam"
+                | "nie przeszkadzać"
+                | "abwesend"
+                | "beschäftigt"
+                | "nicht stören"
+                | "absent"
+                | "ne pas déranger"
+                | "ausente"
+                | "no molestar"
+                | "ocupado"
         )
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn classify(name: &str, label: &str) -> Option<Contact> {
     let name = name.trim();
     let status = label.strip_prefix(name)?.strip_prefix(' ')?.trim();
@@ -55,11 +85,12 @@ fn classify(name: &str, label: &str) -> Option<Contact> {
     })
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn summarize(rows: Vec<Contact>) -> Snapshot {
     let mut online = Vec::new();
     let mut offline = 0;
     for friend in rows {
-        let status = friend.status.to_lowercase();
+        let status = friend.status.trim().to_lowercase();
         if [
             "offline",
             "disconnected",
@@ -70,6 +101,11 @@ fn summarize(rows: Vec<Contact>) -> Snapshot {
             "last seen",
             "був у мережі",
             "була в мережі",
+            "niedostępny",
+            "hors ligne",
+            "desconectado",
+            "sin conexión",
+            "не в сети",
         ]
         .iter()
         .any(|s| status.starts_with(s))
@@ -124,6 +160,32 @@ mod native {
         1
     }
 
+    const FRIENDS_HEADERS: [&str; 9] = [
+        "Друзі",
+        "Znajomi",
+        "Freunde",
+        "Amis",
+        "Amigos",
+        "Amici",
+        "フレンド",
+        "친구",
+        "好友",
+    ];
+
+    unsafe fn or_name_condition(
+        ui: &IUIAutomation,
+        first: &str,
+        rest: &[&str],
+    ) -> windows::core::Result<IUIAutomationCondition> {
+        // SAFETY: caller keeps COM/UIA initialized on this MTA thread.
+        let mut cond = unsafe { ui.CreatePropertyCondition(UIA_NamePropertyId, &first.into())? };
+        for name in rest {
+            let next = unsafe { ui.CreatePropertyCondition(UIA_NamePropertyId, &(*name).into())? };
+            cond = unsafe { ui.CreateOrCondition(&cond, &next)? };
+        }
+        Ok(cond)
+    }
+
     fn friends(ui: &IUIAutomation, window: HWND) -> windows::core::Result<Option<Snapshot>> {
         // SAFETY: all UIA calls and COM references stay on the calling MTA thread.
         unsafe {
@@ -132,9 +194,7 @@ mod native {
                 UIA_ControlTypePropertyId,
                 &UIA_ListItemControlTypeId.0.into(),
             )?;
-            let en = ui.CreatePropertyCondition(UIA_NamePropertyId, &"Friends".into())?;
-            let uk = ui.CreatePropertyCondition(UIA_NamePropertyId, &"Друзі".into())?;
-            let title = ui.CreateOrCondition(&en, &uk)?;
+            let title = or_name_condition(ui, "Friends", &FRIENDS_HEADERS)?;
             let header = root.FindFirst(
                 TreeScope_Descendants,
                 &ui.CreateAndCondition(&kind, &title)?,
@@ -146,7 +206,6 @@ mod native {
             )?;
             let mut row = header;
             let mut rows = Vec::new();
-            let mut skipped = false;
             for _ in 0..256 {
                 let Ok(next) = walker.GetNextSiblingElement(&row) else {
                     break;
@@ -163,26 +222,80 @@ mod native {
                 }
                 let label = button.CurrentName()?.to_string();
                 let fields = button.FindAll(TreeScope_Descendants, &group)?;
-                let mut matched = false;
                 for i in 0..fields.Length()? {
                     let value = fields.GetElement(i)?.CurrentName()?.to_string();
                     if let Some(friend) = classify(&value, &label) {
                         rows.push(friend);
-                        matched = true;
                         break;
                     }
                 }
-                skipped |= !matched;
             }
-            if rows.is_empty()
-                || skipped
-                    && rows
-                        .iter()
-                        .all(|r| r.status.eq_ignore_ascii_case("offline"))
-            {
+            if rows.is_empty() {
                 return Ok(None);
             }
             Ok(Some(summarize(rows)))
+        }
+    }
+
+    pub struct Session {
+        ui: std::mem::ManuallyDrop<IUIAutomation>,
+        cached_window: Option<HWND>,
+    }
+
+    impl Session {
+        pub fn new() -> Option<Self> {
+            // SAFETY: COM is initialized on the owning thread and uninitialized only in Drop
+            // after ManuallyDrop<IUIAutomation> has been released.
+            unsafe {
+                if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                    return None;
+                }
+                let Ok(ui) = CoCreateInstance::<_, IUIAutomation>(
+                    &CUIAutomation,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                ) else {
+                    CoUninitialize();
+                    return None;
+                };
+                Some(Self {
+                    ui: std::mem::ManuallyDrop::new(ui),
+                    cached_window: None,
+                })
+            }
+        }
+
+        pub fn read(&mut self) -> Snapshot {
+            // SAFETY: UIA and COM remain alive for the duration of self.
+            unsafe {
+                if let Some(w) = self.cached_window {
+                    if IsWindow(w.0) != 0 && IsWindowVisible(w.0) != 0 {
+                        if let Ok(Some(snap)) = friends(&self.ui, w) {
+                            return snap;
+                        }
+                    } else {
+                        self.cached_window = None;
+                    }
+                }
+                for w in windows() {
+                    if let Ok(Some(snap)) = friends(&self.ui, w) {
+                        self.cached_window = Some(w);
+                        return snap;
+                    }
+                }
+                self.cached_window = None;
+                Snapshot::Unavailable
+            }
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            // SAFETY: drop all COM interface pointers strictly before CoUninitialize.
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut self.ui);
+                CoUninitialize();
+            }
         }
     }
 
@@ -306,6 +419,10 @@ mod native {
                                     | "Social panel"
                                     | "Social"
                                     | "Open Social Panel"
+                                    | "Panel społecznościowy"
+                                    | "Soziales Panel"
+                                    | "Panneau social"
+                                    | "Panel social"
                             )
                         }) && let Ok(pattern) = button
                             .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
@@ -331,38 +448,15 @@ mod native {
     }
 
     pub fn connect(manual: bool, alive: impl Fn() -> bool) {
-        // SAFETY: all COM references are dropped before CoUninitialize.
-        unsafe {
-            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-                return;
-            }
-            if let Ok(ui) =
-                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-            {
-                connect_inner(&ui, manual, &alive);
-            }
-            CoUninitialize();
+        if let Some(session) = Session::new() {
+            connect_inner(&session.ui, manual, &alive);
         }
     }
 
     pub fn read() -> Snapshot {
-        // SAFETY: dedicated background thread; release UIA objects before uninitializing COM.
-        unsafe {
-            let windows = windows();
-            if windows.is_empty() || CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-                return Snapshot::Unavailable;
-            }
-            let result =
-                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                    .ok()
-                    .and_then(|ui| {
-                        windows
-                            .into_iter()
-                            .find_map(|w| friends(&ui, w).ok().flatten())
-                    });
-            CoUninitialize();
-            result.unwrap_or(Snapshot::Unavailable)
-        }
+        Session::new()
+            .map(|mut session| session.read())
+            .unwrap_or(Snapshot::Unavailable)
     }
 }
 
@@ -377,23 +471,45 @@ pub fn read() -> Snapshot {
     }
 }
 
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const FRESHNESS_WINDOW: Duration = Duration::from_secs(12);
+
 #[derive(Default)]
 pub struct Monitor {
     auto_attempted: bool,
     manual: bool,
     data: Option<Arc<Mutex<(Instant, Snapshot)>>>,
+    connect_lock: Arc<Mutex<()>>,
+    stop_signal: Option<Arc<(Mutex<bool>, std::sync::Condvar)>>,
 }
+
 impl Monitor {
+    fn stop_active(&mut self) {
+        self.data = None;
+        if let Some(signal) = self.stop_signal.take() {
+            if let Ok(mut stopped) = signal.0.lock() {
+                *stopped = true;
+            }
+            signal.1.notify_all();
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_active();
+        self.manual = false;
+    }
+
     pub fn reconnect(&mut self) {
         self.manual = true;
-        self.data = None;
+        self.stop_active();
     }
+
     pub fn update(&mut self, ctx: &egui::Context, enabled: bool, automatic: bool) -> Snapshot {
         if !automatic {
             self.auto_attempted = false;
         }
         if !enabled {
-            self.data = None;
+            self.stop_active();
             self.manual = false;
             return Snapshot::Looking;
         }
@@ -401,38 +517,77 @@ impl Monitor {
         let connect = manual || (automatic && !self.auto_attempted);
         if connect {
             self.auto_attempted = automatic;
-            self.data = None;
+            self.stop_active();
         }
+        let connect_lock = Arc::clone(&self.connect_lock);
         let data = self.data.get_or_insert_with(|| {
             let shared = Arc::new(Mutex::new((Instant::now(), Snapshot::Looking)));
             let weak = Arc::downgrade(&shared);
+            let stop = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let stop_thread = Arc::clone(&stop);
+            self.stop_signal = Some(stop);
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 #[cfg(windows)]
-                if connect && matches!(read(), Snapshot::Unavailable) {
-                    native::connect(manual, || weak.strong_count() > 0);
+                let mut session = native::Session::new();
+                #[cfg(windows)]
+                if connect {
+                    let _guard = connect_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let stopped = stop_thread.0.lock().is_ok_and(|s| *s);
+                    let already_visible = session
+                        .as_mut()
+                        .is_some_and(|s| matches!(s.read(), Snapshot::Visible { .. }));
+                    if !stopped && weak.strong_count() > 0 && !already_visible {
+                        native::connect(manual, || {
+                            weak.strong_count() > 0 && !stop_thread.0.lock().is_ok_and(|s| *s)
+                        });
+                    }
                 }
+                #[cfg(not(windows))]
+                let _ = (&connect_lock, connect, manual);
                 while weak.strong_count() > 0 {
-                    let next = read();
+                    if stop_thread.0.lock().is_ok_and(|s| *s) {
+                        break;
+                    }
+                    #[cfg(windows)]
+                    let next = session
+                        .as_mut()
+                        .map_or(Snapshot::Unavailable, native::Session::read);
+                    #[cfg(not(windows))]
+                    let next = Snapshot::Unavailable;
                     let changed = {
                         let Some(shared) = weak.upgrade() else { break };
                         let Ok(mut slot) = shared.lock() else { break };
-                        let changed = slot.1 != next || slot.0.elapsed() > Duration::from_secs(12);
+                        let changed = slot.1 != next || slot.0.elapsed() > FRESHNESS_WINDOW;
                         *slot = (Instant::now(), next);
                         changed
                     };
                     if changed {
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
                     }
-                    std::thread::sleep(Duration::from_secs(3));
+                    let Ok(stopped) = stop_thread.0.lock() else {
+                        break;
+                    };
+                    if *stopped {
+                        break;
+                    }
+                    let _ = stop_thread.1.wait_timeout(stopped, POLL_INTERVAL);
                 }
             });
             shared
         });
         match data.lock() {
-            Ok(slot) if slot.0.elapsed() < Duration::from_secs(12) => slot.1.clone(),
+            Ok(slot) if slot.0.elapsed() < FRESHNESS_WINDOW => slot.1.clone(),
             _ => Snapshot::Unavailable,
         }
+    }
+}
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.stop_active();
     }
 }
 
@@ -471,11 +626,54 @@ mod tests {
         assert_eq!(online[0].status, "Playing Rocket League");
     }
     #[test]
-    fn tray_visibility_does_not_restart_epic_after_a_user_closes_it() {
-        let mut monitor = Monitor {
-            auto_attempted: true,
-            ..Default::default()
+    fn non_game_and_localized_statuses_are_not_marked_as_playing() {
+        for status in [
+            "Do Not Disturb",
+            "DND",
+            "Busy",
+            "Invisible",
+            "Не турбувати",
+            "Зайнятий",
+            "In Epic Games Launcher",
+            "Nie przeszkadzać",
+            "Nicht stören",
+            "Ne pas déranger",
+            "No molestar",
+        ] {
+            let contact = Contact {
+                name: "Alex".into(),
+                status: status.into(),
+            };
+            assert!(
+                !contact.playing(),
+                "status '{status}' should not be treated as playing"
+            );
+        }
+        let roster = summarize(vec![
+            Contact {
+                name: "A".into(),
+                status: "Niedostępny".into(),
+            },
+            Contact {
+                name: "B".into(),
+                status: "Hors ligne".into(),
+            },
+            Contact {
+                name: "C".into(),
+                status: "Playing Fortnite".into(),
+            },
+        ]);
+        let Snapshot::Visible { online, offline } = roster else {
+            panic!()
         };
+        assert_eq!(offline, 2);
+        assert_eq!(online.len(), 1);
+        assert!(online[0].playing());
+    }
+    #[test]
+    fn tray_visibility_does_not_restart_epic_after_a_user_closes_it() {
+        let mut monitor = Monitor::default();
+        monitor.auto_attempted = true;
         let ctx = egui::Context::default();
         monitor.update(&ctx, false, true);
         assert!(monitor.auto_attempted);
@@ -486,17 +684,35 @@ mod tests {
     }
     #[test]
     fn stale_data_is_cleared_and_disabled_reader_releases_contacts() {
-        let mut monitor = Monitor {
-            manual: false,
-            auto_attempted: false,
-            data: Some(Arc::new(Mutex::new((
-                Instant::now() - Duration::from_secs(20),
-                summarize(vec![classify("A", "A Online").unwrap()]),
-            )))),
-        };
+        let mut monitor = Monitor::default();
+        monitor.data = Some(Arc::new(Mutex::new((
+            Instant::now() - Duration::from_secs(20),
+            summarize(vec![classify("A", "A Online").unwrap()]),
+        ))));
         let ctx = egui::Context::default();
         assert_eq!(monitor.update(&ctx, true, false), Snapshot::Unavailable);
         monitor.update(&ctx, false, false);
         assert!(monitor.data.is_none());
+    }
+    #[test]
+    fn hiding_widget_stops_polling_thread_promptly() {
+        let mut monitor = Monitor::default();
+        let ctx = egui::Context::default();
+        monitor.update(&ctx, true, false);
+        let stop = Arc::clone(monitor.stop_signal.as_ref().expect("polling started"));
+        assert!(monitor.data.is_some());
+        assert!(!*stop.0.lock().unwrap());
+
+        let snap = monitor.update(&ctx, false, true);
+        assert_eq!(snap, Snapshot::Looking);
+        assert!(monitor.data.is_none());
+        assert!(monitor.stop_signal.is_none());
+        assert!(*stop.0.lock().unwrap());
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Arc::strong_count(&stop) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(Arc::strong_count(&stop), 1);
     }
 }

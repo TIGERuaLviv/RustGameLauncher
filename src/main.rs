@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[cfg(windows)]
 mod updates;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -91,22 +90,25 @@ Options:
 
 fn main() -> eframe::Result<()> {
     #[cfg(windows)]
-    if let Some(pid) = std::env::var("STEAM_PULSE_RESTART_PARENT")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
     {
-        use windows_sys::Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
-        };
-        // SAFETY: the handle is used only for a bounded wait and closed once.
-        unsafe {
-            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-            if !h.is_null() {
-                WaitForSingleObject(h, 5000);
-                CloseHandle(h);
+        if let Some(pid) = std::env::var("STEAM_PULSE_RESTART_PARENT")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            use windows_sys::Win32::{
+                Foundation::CloseHandle,
+                System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+            };
+            // SAFETY: the handle is used only for a bounded wait and closed once.
+            unsafe {
+                let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+                if !h.is_null() {
+                    WaitForSingleObject(h, 5000);
+                    CloseHandle(h);
+                }
             }
         }
+        updates::cleanup_old_backups();
     }
     let args = match parse_args() {
         Ok(parsed) => parsed,

@@ -6,29 +6,86 @@ pub(super) fn latest(rx: &watch::Receiver<Option<FriendsListState>>) -> FriendsL
         .unwrap_or_else(|| FriendsListState::Unavailable(String::new()))
 }
 
+pub(super) fn poll_delay(
+    cfg: &AppConfig,
+    visible: bool,
+    gaming: bool,
+    private: bool,
+) -> Option<Duration> {
+    let wants_notifications =
+        cfg.notify_enabled && (cfg.notify_friend_online || cfg.notify_friend_in_game);
+    if !cfg.show_friends_block && !wants_notifications {
+        return None;
+    }
+    if visible {
+        return Some(Duration::from_secs(if private { 60 } else { 3 }));
+    }
+    if !wants_notifications {
+        return None;
+    }
+    if private {
+        return Some(Duration::from_secs(60));
+    }
+    Some(Duration::from_secs(if gaming { 30 } else { 20 }))
+}
+
 pub(super) async fn poll(
     mut configs: watch::Receiver<AppConfig>,
     latest: watch::Sender<Option<FriendsListState>>,
     api: Arc<dyn SteamApi>,
+    signals: WorkerSignals,
     tx: mpsc::Sender<WorkerToUiEvent>,
     cb: RepaintCallback,
 ) {
     let mut state = WorkerSyncState::default();
+    let mut active_creds: Option<(String, String)> = None;
     let mut backoff = 3;
     loop {
         let cfg = configs.borrow_and_update().clone();
         if !cfg.is_configured() {
-            if configs.changed().await.is_err() {
-                break;
+            state = WorkerSyncState::default();
+            active_creds = None;
+            latest.send_replace(None);
+            backoff = 3;
+            tokio::select! {
+                changed = configs.changed() => if changed.is_err() { break },
+                _ = signals.wake.notified() => {},
             }
             continue;
         }
-        let sid = cfg.parsed_steam_id64().unwrap();
-        let result = tokio::select! {
-            r=api.fetch_friends(&cfg.steam_api_key,sid)=>r,
-            changed=configs.changed()=>{if changed.is_err(){break}continue}
+        let creds = (cfg.steam_id64.clone(), cfg.steam_api_key.clone());
+        if active_creds.as_ref() != Some(&creds) {
+            state = WorkerSyncState::default();
+            latest.send_replace(None);
+            active_creds = Some(creds);
+            backoff = 3;
+        }
+        if poll_delay(
+            &cfg,
+            signals.visible.load(std::sync::atomic::Ordering::Relaxed),
+            signals.gaming.load(std::sync::atomic::Ordering::Relaxed),
+            false,
+        )
+        .is_none()
+        {
+            tokio::select! {
+                changed = configs.changed() => if changed.is_err() { break },
+                _ = signals.wake.notified() => {},
+            }
+            continue;
+        }
+        let Ok(sid) = cfg.parsed_steam_id64() else {
+            tokio::select! {
+                changed = configs.changed() => if changed.is_err() { break },
+                _ = signals.wake.notified() => {},
+            }
+            continue;
         };
-        let delay = match result {
+        let result = tokio::select! {
+            r = api.fetch_friends(&cfg.steam_api_key, sid) => r,
+            changed = configs.changed() => { if changed.is_err() { break } continue }
+        };
+        let next_delay = match result {
             Ok(friends) => {
                 backoff = 3;
                 let private = matches!(friends, FriendsListState::Private);
@@ -40,20 +97,36 @@ pub(super) async fn poll(
                     latest.send_replace(Some(friends.clone()));
                     emit(&tx, &cb, WorkerToUiEvent::FriendsUpdated(friends));
                 }
-                if private { 60 } else { 3 }
+                poll_delay(
+                    &cfg,
+                    signals.visible.load(std::sync::atomic::Ordering::Relaxed),
+                    signals.gaming.load(std::sync::atomic::Ordering::Relaxed),
+                    private,
+                )
             }
             Err(SteamApiError::RateLimited { retry_after_secs }) => {
-                retry_after_secs.unwrap_or(60).max(1)
+                Some(Duration::from_secs(retry_after_secs.unwrap_or(60).max(1)))
             }
-            Err(SteamApiError::InvalidApiKey) => 300,
+            Err(SteamApiError::InvalidApiKey) => Some(Duration::from_secs(300)),
             Err(_) => {
                 backoff = (backoff * 2).min(120);
-                backoff
+                Some(Duration::from_secs(backoff))
             }
         };
-        tokio::select! {
-            _=tokio::time::sleep(Duration::from_secs(delay))=>{},
-            changed=configs.changed()=>if changed.is_err(){break}
+        match next_delay {
+            Some(delay) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {},
+                    changed = configs.changed() => if changed.is_err() { break },
+                    _ = signals.wake.notified() => {},
+                }
+            }
+            None => {
+                tokio::select! {
+                    changed = configs.changed() => if changed.is_err() { break },
+                    _ = signals.wake.notified() => {},
+                }
+            }
         }
     }
 }
@@ -118,4 +191,48 @@ fn notify(
 
     sync_state.prev_friend_presence = current_friends;
     sync_state.baseline_notifications_ready = matches!(friends, FriendsListState::Loaded { .. });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_cfg() -> AppConfig {
+        AppConfig {
+            show_friends_block: true,
+            notify_enabled: true,
+            notify_friend_online: true,
+            notify_friend_in_game: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn poll_delay_adapts_to_visibility_gaming_privacy_and_settings() {
+        let mut cfg = base_cfg();
+        assert_eq!(poll_delay(&cfg, true, false, false), Some(Duration::from_secs(3)));
+        assert_eq!(poll_delay(&cfg, true, true, false), Some(Duration::from_secs(3)));
+        assert_eq!(poll_delay(&cfg, true, true, true), Some(Duration::from_secs(60)));
+        assert_eq!(poll_delay(&cfg, false, true, false), Some(Duration::from_secs(30)));
+        assert_eq!(poll_delay(&cfg, false, false, false), Some(Duration::from_secs(20)));
+        assert_eq!(poll_delay(&cfg, true, false, true), Some(Duration::from_secs(60)));
+
+        cfg.notify_enabled = false;
+        assert_eq!(poll_delay(&cfg, false, false, false), None);
+        assert_eq!(poll_delay(&cfg, false, true, false), None);
+        assert_eq!(poll_delay(&cfg, true, false, false), Some(Duration::from_secs(3)));
+        assert_eq!(poll_delay(&cfg, true, true, false), Some(Duration::from_secs(3)));
+
+        cfg.show_friends_block = false;
+        assert_eq!(poll_delay(&cfg, true, false, false), None);
+        assert_eq!(poll_delay(&cfg, false, true, true), None);
+
+        cfg.notify_enabled = true;
+        cfg.notify_friend_online = false;
+        cfg.notify_friend_in_game = false;
+        assert_eq!(poll_delay(&cfg, true, false, false), None);
+
+        cfg.notify_friend_in_game = true;
+        assert_eq!(poll_delay(&cfg, false, false, false), Some(Duration::from_secs(20)));
+    }
 }

@@ -189,6 +189,36 @@ pub fn icon(path: &Path) -> Option<egui::ColorImage> {
                             [N as usize; 2],
                             bytes,
                         ));
+                    } else {
+                        let mut color = bytes.to_vec();
+                        std::ptr::write_bytes(pixels.cast::<u8>(), 0xFF, (N * N * 4) as usize);
+                        if DrawIconEx(dc, 0, 0, icon, N, N, 0, null_mut(), DI_MASK) != 0 {
+                            GdiFlush();
+                            let mask = std::slice::from_raw_parts(
+                                pixels.cast::<u8>(),
+                                (N * N * 4) as usize,
+                            );
+                            let mut has_opaque = false;
+                            for (dst, m) in color
+                                .as_chunks_mut::<4>()
+                                .0
+                                .iter_mut()
+                                .zip(mask.as_chunks::<4>().0.iter())
+                            {
+                                if m[0] == 0 {
+                                    dst[3] = 255;
+                                    has_opaque = true;
+                                } else {
+                                    dst[3] = 0;
+                                }
+                            }
+                            if has_opaque {
+                                result = Some(egui::ColorImage::from_rgba_unmultiplied(
+                                    [N as usize; 2],
+                                    &color,
+                                ));
+                            }
+                        }
                     }
                 }
                 SelectObject(dc, old);
