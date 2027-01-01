@@ -126,9 +126,48 @@ pub fn cleanup_old_backups() {
 }
 
 #[cfg(windows)]
+fn sha256_file(path: &Path) -> Result<[u8; 32], Error> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    Ok(out)
+}
+
+#[cfg(windows)]
 async fn download(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>, Error> {
-    let mut response = client.get(url).send().await?.error_for_status()?;
-    let mut bytes = Vec::new();
+    if !url.starts_with("https://") {
+        return Err("Refusing non-HTTPS update URL".into());
+    }
+    let mut response = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, "Steam-Pulse")
+        .timeout(std::time::Duration::from_secs(60))
+        .send()
+        .await?
+        .error_for_status()?;
+    if response.url().scheme() != "https" {
+        return Err("Update redirected to non-HTTPS URL".into());
+    }
+    if let Some(len) = response.content_length()
+        && len as usize > limit
+    {
+        return Err("Oversized update".into());
+    }
+    let initial = response
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(limit));
+    let mut bytes = Vec::with_capacity(initial);
     while let Some(chunk) = response.chunk().await? {
         if chunk.len() > limit - bytes.len() {
             return Err("Oversized update".into());
@@ -139,9 +178,87 @@ async fn download(client: &reqwest::Client, url: &str, limit: usize) -> Result<V
 }
 
 #[cfg(windows)]
-pub fn check() -> Result<Option<(std::path::PathBuf, fs::File)>, Error> {
+pub async fn check_async(
+    client: reqwest::Client,
+) -> Result<Option<(std::path::PathBuf, fs::File)>, Box<dyn std::error::Error + Send + Sync>> {
+    check_with_client(client)
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })
+}
+
+#[cfg(windows)]
+async fn check_with_client(
+    client: reqwest::Client,
+) -> Result<Option<(std::path::PathBuf, fs::File)>, Error> {
     use std::io::Write;
     use std::os::windows::fs::OpenOptionsExt;
+    let metadata = download(
+        &client,
+        "https://api.github.com/repos/TIGERuaLviv/RustGameLauncher/releases/latest",
+        1024 * 1024,
+    )
+    .await?;
+    let data: serde_json::Value = serde_json::from_slice(&metadata)?;
+    let tag = data["tag_name"].as_str().ok_or("Missing release tag")?;
+    let Some(version) = parse_update_version(env!("CARGO_PKG_VERSION"), tag)? else {
+        return Ok(None);
+    };
+    let version_str = version.to_string();
+    let url = format!("{ROOT}/v{version_str}/steam-pulse.exe");
+    let sig = download(&client, &format!("{url}.sig"), 64).await?;
+    let exe = download(&client, &url, 64 * 1024 * 1024).await?;
+    verify(&version_str, &exe, &sig)?;
+    let expected_digest = ring::digest::digest(&ring::digest::SHA256, &exe);
+    let mut expected_hash = [0u8; 32];
+    expected_hash.copy_from_slice(expected_digest.as_ref());
+    let current = std::env::current_exe()?;
+    let pending = current.with_extension(format!("{}.pending", std::process::id()));
+    let previous = current.with_extension(format!("{}.bak", env!("CARGO_PKG_VERSION")));
+    let mut file = fs::File::create_new(&pending)?;
+    let result = (|| -> Result<_, Error> {
+        file.write_all(&exe)?;
+        file.sync_all()?;
+        drop(file);
+        drop(exe);
+        // Hold the verified image against writes while moving it into place.
+        let _staged = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 4)
+            .open(&pending)?;
+        if sha256_file(&pending)? != expected_hash {
+            return Err("Staged update changed".into());
+        }
+        fs::rename(&current, &previous)?;
+        if let Err(e) = fs::rename(&pending, &current) {
+            let _ = fs::rename(&previous, &current);
+            return Err(e.into());
+        }
+        let verify_installed = (|| -> Result<fs::File, Error> {
+            let guard = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&current)?;
+            if sha256_file(&current)? != expected_hash {
+                return Err("Installed update changed".into());
+            }
+            Ok(guard)
+        })();
+        match verify_installed {
+            Ok(guard) => Ok(Some((current, guard))),
+            Err(err) => {
+                let _ = fs::rename(&previous, &current);
+                Err(err)
+            }
+        }
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(pending);
+    }
+    result
+}
+
+#[cfg(windows)]
+pub fn check() -> Result<Option<(std::path::PathBuf, fs::File)>, Error> {
     use std::time::Duration;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -152,65 +269,7 @@ pub fn check() -> Result<Option<(std::path::PathBuf, fs::File)>, Error> {
                 .user_agent("Steam-Pulse")
                 .timeout(Duration::from_secs(60))
                 .build()?;
-            let metadata = download(
-                &client,
-                "https://api.github.com/repos/TIGERuaLviv/RustGameLauncher/releases/latest",
-                1024 * 1024,
-            )
-            .await?;
-            let data: serde_json::Value = serde_json::from_slice(&metadata)?;
-            let tag = data["tag_name"].as_str().ok_or("Missing release tag")?;
-            let Some(version) = parse_update_version(env!("CARGO_PKG_VERSION"), tag)? else {
-                return Ok(None);
-            };
-            let version_str = version.to_string();
-            let url = format!("{ROOT}/v{version_str}/steam-pulse.exe");
-            let sig = download(&client, &format!("{url}.sig"), 64).await?;
-            let exe = download(&client, &url, 64 * 1024 * 1024).await?;
-            verify(&version_str, &exe, &sig)?;
-            let current = std::env::current_exe()?;
-            let pending = current.with_extension(format!("{}.pending", std::process::id()));
-            let previous = current.with_extension(format!("{}.bak", env!("CARGO_PKG_VERSION")));
-            let mut file = fs::File::create_new(&pending)?;
-            let result = (|| -> Result<_, Error> {
-                file.write_all(&exe)?;
-                file.sync_all()?;
-                drop(file);
-                // Hold the verified image against writes while moving it into place.
-                let _staged = fs::OpenOptions::new()
-                    .read(true)
-                    .share_mode(1 | 4)
-                    .open(&pending)?;
-                if fs::read(&pending)? != exe {
-                    return Err("Staged update changed".into());
-                }
-                fs::rename(&current, &previous)?;
-                if let Err(e) = fs::rename(&pending, &current) {
-                    let _ = fs::rename(&previous, &current);
-                    return Err(e.into());
-                }
-                let verify_installed = (|| -> Result<fs::File, Error> {
-                    let guard = fs::OpenOptions::new()
-                        .read(true)
-                        .share_mode(1)
-                        .open(&current)?;
-                    if fs::read(&current)? != exe {
-                        return Err("Installed update changed".into());
-                    }
-                    Ok(guard)
-                })();
-                match verify_installed {
-                    Ok(guard) => Ok(Some((current, guard))),
-                    Err(err) => {
-                        let _ = fs::rename(&previous, &current);
-                        Err(err)
-                    }
-                }
-            })();
-            if result.is_err() {
-                let _ = fs::remove_file(pending);
-            }
-            result
+            check_with_client(client).await
         })
 }
 

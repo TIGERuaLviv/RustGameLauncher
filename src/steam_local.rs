@@ -634,6 +634,7 @@ pub fn scan_recent_screenshots(
             .then_with(|| b.path.cmp(&a.path))
     });
     shots.truncate(limit);
+    shots.shrink_to_fit();
     (shots, primary_dir)
 }
 

@@ -141,6 +141,7 @@ pub(super) fn collect_asset_requests(
 
 pub(super) async fn avatars(
     mut rx: watch::Receiver<Option<FriendsListState>>,
+    mut visible_rx: watch::Receiver<bool>,
     api: Arc<dyn SteamApi>,
     db: Option<Arc<Mutex<PulseDb>>>,
     tx: mpsc::Sender<WorkerToUiEvent>,
@@ -148,6 +149,13 @@ pub(super) async fn avatars(
 ) {
     let mut loaded = HashMap::new();
     loop {
+        if !*visible_rx.borrow_and_update() {
+            tokio::select! {
+                res = visible_rx.changed() => if res.is_err() { break },
+                res = rx.changed() => if res.is_err() { break },
+            }
+            continue;
+        }
         let friends = presence::latest(&rx);
         let mut requests = vec![];
         loaded.retain(|k,_|matches!(&friends,FriendsListState::Loaded{top_friends,..} if top_friends.iter().any(|f|k==&AssetKey::Avatar(f.steam_id64))));
@@ -166,18 +174,21 @@ pub(super) async fn avatars(
             }
         }
 
-        fetch_and_decode_assets(
-            requests,
-            api.clone(),
-            db.clone(),
-            tx.clone(),
-            cb.clone(),
-            &mut loaded,
-        )
-        .await;
+        if !requests.is_empty() {
+            fetch_and_decode_assets(
+                requests,
+                api.clone(),
+                db.clone(),
+                tx.clone(),
+                cb.clone(),
+                &mut loaded,
+            )
+            .await;
+        }
         tokio::select! {
-            res=rx.changed()=>if res.is_err(){break},
-            _=tokio::time::sleep(Duration::from_secs(30))=>{}
+            res = rx.changed() => if res.is_err() { break },
+            res = visible_rx.changed() => if res.is_err() { break },
+            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
         }
     }
 }
@@ -412,6 +423,14 @@ pub(super) async fn fetch_and_decode_assets(
                 .await;
             }
         }
+    }
+    if let Some(db) = db {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(guard) = db.lock() {
+                let _ = guard.shrink_memory();
+            }
+        })
+        .await;
     }
 }
 

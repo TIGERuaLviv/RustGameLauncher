@@ -84,21 +84,22 @@ fn parse(data: &Value, now: i64) -> Option<Vec<Giveaway>> {
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-fn shared_client() -> Option<&'static reqwest::Client> {
-    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .https_only(true)
-                .timeout(Duration::from_secs(12))
-                .build()
-                .ok()
-        })
-        .as_ref()
+fn build_fallback_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .https_only(true)
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(12))
+        .build()
+        .ok()
 }
 
 async fn read_bounded(response: &mut reqwest::Response, limit: usize) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
+    let initial = response
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(limit));
+    let mut bytes = Vec::with_capacity(initial);
     while let Some(chunk) = response.chunk().await.ok()? {
         if chunk.len() > limit.saturating_sub(bytes.len()) {
             return None;
@@ -108,11 +109,15 @@ async fn read_bounded(response: &mut reqwest::Response, limit: usize) -> Option<
     Some(bytes)
 }
 
-async fn fetch(country: &str) -> Option<Vec<Giveaway>> {
+async fn fetch(client: Option<reqwest::Client>, country: &str) -> Option<Vec<Giveaway>> {
     let cc = country.to_ascii_uppercase();
-    let client = shared_client()?;
+    let client = match client {
+        Some(c) => c,
+        None => build_fallback_client()?,
+    };
     let mut response = client
         .get("https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions")
+        .timeout(Duration::from_secs(12))
         .query(&[
             ("locale", "en-US"),
             ("country", &cc),
@@ -123,6 +128,9 @@ async fn fetch(country: &str) -> Option<Vec<Giveaway>> {
         .ok()?
         .error_for_status()
         .ok()?;
+    if response.url().scheme() != "https" {
+        return None;
+    }
     let bytes = read_bounded(&mut response, MAX_RESPONSE_BYTES).await?;
     let json: Value = serde_json::from_slice(&bytes).ok()?;
     parse(&json, chrono::Utc::now().timestamp())
@@ -141,12 +149,13 @@ impl Feed {
         region: Option<&'static str>,
         games: &mut Vec<Giveaway>,
     ) {
-        self.update_on(None, ctx, region, games);
+        self.update_on(None, None, ctx, region, games);
     }
 
     pub fn update_on(
         &mut self,
         runtime: Option<&tokio::runtime::Handle>,
+        client: Option<reqwest::Client>,
         ctx: &egui::Context,
         region: Option<&'static str>,
         games: &mut Vec<Giveaway>,
@@ -182,7 +191,7 @@ impl Feed {
         let ctx = ctx.clone();
         if let Some(handle) = runtime {
             handle.spawn(async move {
-                let result = fetch(cc).await;
+                let result = fetch(client, cc).await;
                 let _ = tx.send(result);
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             });
@@ -192,7 +201,7 @@ impl Feed {
                     .enable_all()
                     .build()
                     .ok()
-                    .and_then(|rt| rt.block_on(fetch(cc)));
+                    .and_then(|rt| rt.block_on(fetch(client, cc)));
                 let _ = tx.send(result);
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             });
@@ -234,7 +243,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "live regional catalog"]
     async fn live_ua() {
-        let offers = fetch("ua").await.expect("Epic response");
+        let offers = fetch(None, "ua").await.expect("Epic response");
         println!("Active offers: {}", offers.len());
         for item in offers {
             println!("{} {}", item.title, item.url);

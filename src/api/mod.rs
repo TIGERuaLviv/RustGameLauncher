@@ -106,6 +106,11 @@ pub trait SteamApi: Send + Sync {
 
     fn cdn_base_url(&self) -> &str;
 
+    /// Returns a cloned handle to the underlying shared HTTP client, if available.
+    fn http_client(&self) -> Option<reqwest::Client> {
+        None
+    }
+
     /// Optional enrichment: fetches Steam level XP progress (`GetBadges/v1`).
     async fn fetch_level_xp(
         &self,
@@ -216,11 +221,18 @@ impl HttpSteamApi {
         store_base_url: impl Into<String>,
         cdn_base_url: impl Into<String>,
     ) -> Result<Self, SteamApiError> {
+        let api_base_url = trim_trailing_slash(api_base_url.into());
+        let store_base_url = trim_trailing_slash(store_base_url.into());
+        let cdn_base_url = trim_trailing_slash(cdn_base_url.into());
+        let https_only = api_base_url.starts_with("https://")
+            && store_base_url.starts_with("https://")
+            && cdn_base_url.starts_with("https://");
         let client = Client::builder()
+            .https_only(https_only)
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(REQUEST_TIMEOUT)
             .pool_max_idle_per_host(2)
-            .pool_idle_timeout(Duration::from_secs(45))
+            .pool_idle_timeout(Duration::from_secs(30))
             .user_agent(concat!("steam-pulse/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|err| SteamApiError::Network(err.to_string()))?;
@@ -229,9 +241,9 @@ impl HttpSteamApi {
             roster: Default::default(),
             retry_at: Default::default(),
             client,
-            api_base_url: trim_trailing_slash(api_base_url.into()),
-            store_base_url: trim_trailing_slash(store_base_url.into()),
-            cdn_base_url: trim_trailing_slash(cdn_base_url.into()),
+            api_base_url,
+            store_base_url,
+            cdn_base_url,
         })
     }
 
@@ -767,9 +779,17 @@ impl SteamApi for HttpSteamApi {
     }
 
     async fn download_bytes(&self, url: &str) -> Result<(Vec<u8>, String), SteamApiError> {
+        let upgraded;
+        let target_url =
+            if self.cdn_base_url.starts_with("https://") && let Some(rest) = url.strip_prefix("http://") {
+                upgraded = format!("https://{rest}");
+                upgraded.as_str()
+            } else {
+                url
+            };
         let resp = self
             .client
-            .get(url)
+            .get(target_url)
             .send()
             .await
             .map_err(|err| SteamApiError::Network(redact_url_key_param(&err.to_string())))?;
@@ -801,8 +821,12 @@ impl SteamApi for HttpSteamApi {
             )));
         }
 
+        let initial = resp
+            .content_length()
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or(0, |n| n.min(MAX_IMAGE_DOWNLOAD_BYTES));
         let mut resp = resp;
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(initial);
         while let Some(chunk) = resp
             .chunk()
             .await
@@ -821,6 +845,10 @@ impl SteamApi for HttpSteamApi {
 
     fn cdn_base_url(&self) -> &str {
         &self.cdn_base_url
+    }
+
+    fn http_client(&self) -> Option<reqwest::Client> {
+        Some(self.client.clone())
     }
 
     async fn fetch_level_xp(
@@ -1139,6 +1167,7 @@ impl SteamApi for HttpSteamApi {
                 AchievementShowcase::default(),
             ));
         };
+        drop(body);
         let Some(stats) = env.playerstats else {
             return Ok((
                 AchievementProgress::NoneForGame,
@@ -1352,8 +1381,10 @@ fn parse_retry_after(resp: &reqwest::Response) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
+const MAX_API_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 async fn read_response_parts(
-    resp: reqwest::Response,
+    mut resp: reqwest::Response,
     api_key: &str,
 ) -> Result<(StatusCode, String, String), SteamApiError> {
     let status = resp.status();
@@ -1363,10 +1394,34 @@ async fn read_response_parts(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let body = resp
-        .text()
+    if let Some(len) = resp.content_length()
+        && len as usize > MAX_API_RESPONSE_BYTES
+    {
+        return Err(SteamApiError::InvalidResponse(format!(
+            "API response too large ({len} bytes)"
+        )));
+    }
+    let initial = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(MAX_API_RESPONSE_BYTES));
+    let mut bytes = Vec::with_capacity(initial);
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|err| SteamApiError::Network(sanitize_error(&err.to_string(), api_key)))?;
+        .map_err(|err| SteamApiError::Network(sanitize_error(&err.to_string(), api_key)))?
+    {
+        if chunk.len() > MAX_API_RESPONSE_BYTES - bytes.len() {
+            return Err(SteamApiError::InvalidResponse(format!(
+                "API response exceeded {MAX_API_RESPONSE_BYTES} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
     Ok((status, content_type, body))
 }
 

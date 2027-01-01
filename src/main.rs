@@ -127,11 +127,13 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .try_init();
+    if cfg!(debug_assertions) || args.sync_once || std::env::var_os("RUST_LOG").is_some() {
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_env_filter(filter)
+            .try_init();
+    }
 
     let data_dir = args.config_dir.unwrap_or_else(default_data_dir);
     let config_path = data_dir.join(CONFIG_FILE_NAME);
@@ -229,6 +231,8 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
+        persist_window: false,
+        system_font_fallback: false,
         ..Default::default()
     };
 
@@ -261,6 +265,8 @@ fn main() -> eframe::Result<()> {
                 }
             };
 
+            #[cfg(windows)]
+            let update_client = steam_pulse::api::SteamApi::http_client(api.as_ref());
             let deps = AppDependencies {
                 config_path,
                 db_path,
@@ -279,15 +285,29 @@ fn main() -> eframe::Result<()> {
             if production && initial_cfg.auto_update {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let ctx = cc.egui_ctx.clone();
-                std::thread::spawn(move || match updates::check() {
-                    Ok(Some(update)) => {
-                        if tx.send(update).is_ok() {
-                            ctx.request_repaint();
+                if let (Some(rt), Some(client)) = (app.worker_runtime_handle(), update_client) {
+                    rt.spawn(async move {
+                        match updates::check_async(client).await {
+                            Ok(Some(update)) => {
+                                if tx.send(update).is_ok() {
+                                    ctx.request_repaint();
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => warn!("Update check failed: {err}"),
                         }
-                    }
-                    Ok(None) => {}
-                    Err(err) => warn!("Update check failed: {err}"),
-                });
+                    });
+                } else {
+                    std::thread::spawn(move || match updates::check() {
+                        Ok(Some(update)) => {
+                            if tx.send(update).is_ok() {
+                                ctx.request_repaint();
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => warn!("Update check failed: {err}"),
+                    });
+                }
                 return Ok(Box::new(app.with_updates(rx)));
             }
             Ok(Box::new(app))

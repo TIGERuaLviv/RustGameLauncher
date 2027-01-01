@@ -108,9 +108,8 @@ pub fn render_screenshots_card(ui: &mut egui::Ui, state: &UiState, intents: &mut
             Sense::click(),
         );
         let game_name = state
-            .owned_game_names
-            .get(&shot.app_id)
-            .cloned()
+            .game_name(shot.app_id)
+            .map(str::to_owned)
             .unwrap_or_else(|| format!("App {}", shot.app_id));
         let a11y_label = format!("{} {}", text.screenshots_title, game_name);
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, a11y_label.clone()));

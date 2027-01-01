@@ -336,15 +336,17 @@ impl PulseDb {
                     )?;
                     (name, delta)
                 } else if *new_forever == prev.playtime_forever_min {
-                    tx.execute(
-                        "UPDATE playtime_snapshots
-                         SET game_name = ?1,
-                             updated_at_utc = ?2,
-                             pending_dip_min = NULL,
-                             pending_dip_count = 0
-                         WHERE steam_id = ?3 AND app_id = ?4",
-                        params![name, now_ts, steam_id, *app_id],
-                    )?;
+                    if prev.pending_dip_count != 0 || prev.game_name != name {
+                        tx.execute(
+                            "UPDATE playtime_snapshots
+                             SET game_name = ?1,
+                                 updated_at_utc = ?2,
+                                 pending_dip_min = NULL,
+                                 pending_dip_count = 0
+                             WHERE steam_id = ?3 AND app_id = ?4",
+                            params![name, now_ts, steam_id, *app_id],
+                        )?;
+                    }
                     (name, 0)
                 } else if prev.pending_dip_count == 0 {
                     // 1st consecutive lower reading: retain high-water mark to avoid double-counting.
@@ -536,6 +538,8 @@ impl PulseDb {
             let minutes = top_games
                 .iter()
                 .fold(0_u32, |acc, &(_, m)| acc.saturating_add(m));
+            top_games.truncate(3);
+            top_games.shrink_to_fit();
             days.push(DailyPlaytimePoint {
                 date,
                 minutes,
@@ -600,6 +604,8 @@ impl PulseDb {
             let minutes = top_games
                 .iter()
                 .fold(0_u32, |acc, &(_, m)| acc.saturating_add(m));
+            top_games.truncate(3);
+            top_games.shrink_to_fit();
             heatmap_28_days.push(DailyPlaytimePoint {
                 date,
                 minutes,
@@ -1695,5 +1701,26 @@ mod tests {
         let res_broken = db_broken.query_playtime_analytics(SID_A, today).unwrap();
         assert_eq!(res_broken.current_streak_days, 0);
         assert_eq!(res_broken.longest_streak_days, 4);
+    }
+
+    #[test]
+    fn unchanged_snapshot_skips_redundant_update() {
+        let mut db = PulseDb::open_in_memory().unwrap();
+        let t1 = utc(2026, 12, 27, 10, 0, 0);
+        let t2 = utc(2026, 12, 27, 10, 30, 0);
+        db.record_playtime_snapshot(SID_A, t1, 0, &[snap(730, "CS2", 120)])
+            .unwrap();
+        db.record_playtime_snapshot(SID_A, t2, 0, &[snap(730, "CS2", 120)])
+            .unwrap();
+        let updated_at: i64 = db
+            .conn
+            .query_row(
+                "SELECT updated_at_utc FROM playtime_snapshots WHERE app_id = 730",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(updated_at, t1.timestamp());
+        db.shrink_memory().unwrap();
     }
 }

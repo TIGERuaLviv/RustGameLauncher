@@ -58,6 +58,7 @@ pub struct SteamPulseApp {
     presence: Option<crate::models::FriendsListState>,
     giveaways: crate::giveaways::Feed,
     epic_monitor: crate::epic_presence::Monitor,
+    pending_assets: std::collections::HashMap<AssetKey, (usize, usize, Vec<u8>)>,
     ui_state: UiState,
     window_visible: bool,
     quick_peek_was_hidden: bool,
@@ -75,10 +76,18 @@ pub struct SteamPulseApp {
     lucky_roll_counter: u64,
 }
 
+const MAX_PENDING_ASSETS: usize = 32;
+
 impl SteamPulseApp {
     pub fn with_updates(mut self, rx: std::sync::mpsc::Receiver<(PathBuf, std::fs::File)>) -> Self {
         self.updates = Some(rx);
         self
+    }
+
+    /// Returns a handle to the background worker's shared Tokio runtime, if running.
+    #[must_use]
+    pub fn worker_runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.worker.as_ref().and_then(WorkerHandle::runtime_handle)
     }
 
     fn restart_if_ready(&mut self, ctx: &egui::Context) {
@@ -125,6 +134,8 @@ impl SteamPulseApp {
 
     /// Initializes app state, loads config and cached SQLite dashboard, and spawns the background worker.
     pub fn new(ctx: &egui::Context, deps: AppDependencies) -> Self {
+        crate::ui::theme::apply_theme(ctx);
+
         let cfg = load_config(&deps.config_path)
             .unwrap_or_else(|err| {
                 warn!("Failed to load config at {:?}: {err}", deps.config_path);
@@ -138,6 +149,7 @@ impl SteamPulseApp {
         }
 
         let mut ui_state = UiState::new(cfg.clone());
+        ui_state.mark_theme_applied();
         ui_state.system_accent_rgb = deps.platform.read_system_accent_color();
         ui_state.available_monitors = deps.platform.list_monitors();
 
@@ -148,11 +160,16 @@ impl SteamPulseApp {
             if cfg.is_configured()
                 && let Ok(sid) = cfg.parsed_steam_id64()
                 && let Ok(db) = PulseDb::open(&deps.db_path)
-                && let Ok(Some(mut cached)) = db.get_cached_dashboard(sid)
             {
-                cached.is_cached_stale = true;
-                ui_state.dashboard = Some(cached);
-                ui_state.connection_status = ConnectionStatus::Connecting;
+                if let Ok(Some(mut cached)) = db.get_cached_dashboard(sid) {
+                    cached.is_cached_stale = true;
+                    ui_state.dashboard = Some(cached);
+                    ui_state.connection_status = ConnectionStatus::Connecting;
+                } else {
+                    ui_state.is_initial_loading = true;
+                    ui_state.connection_status = ConnectionStatus::Connecting;
+                }
+                let _ = db.shrink_memory();
             } else if cfg.is_configured() {
                 ui_state.is_initial_loading = true;
                 ui_state.connection_status = ConnectionStatus::Connecting;
@@ -175,6 +192,17 @@ impl SteamPulseApp {
             }
         };
 
+        if deps.start_minimized
+            && let Some(w) = &worker
+        {
+            w.set_visible(false);
+        }
+
+        ui_state
+            .settings_draft
+            .epic
+            .set_runtime_handle(worker.as_ref().and_then(WorkerHandle::runtime_handle));
+
         let initial_ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
         let initial_mon = resolve_target_monitor(&ui_state.config, &ui_state.available_monitors);
         let (initial_w, initial_h) =
@@ -194,6 +222,7 @@ impl SteamPulseApp {
             presence: None,
             giveaways: Default::default(),
             epic_monitor: Default::default(),
+            pending_assets: std::collections::HashMap::new(),
             ui_state,
             window_visible: !deps.start_minimized,
             quick_peek_was_hidden: false,
@@ -430,13 +459,19 @@ impl SteamPulseApp {
                 }
                 WorkerToUiEvent::CacheBytes(bytes) => self.cache_bytes = bytes,
                 WorkerToUiEvent::KeepArtwork(keys) => {
-                    self.ui_state.textures.retain(|k, _| {
+                    let retain_fn = |k: &AssetKey| {
                         matches!(k, AssetKey::Avatar(_) | AssetKey::Screenshot(_))
                             || keys.contains(k)
-                    });
+                    };
+                    self.ui_state.textures.retain(|k, _| retain_fn(k));
+                    self.pending_assets.retain(|k, _| retain_fn(k));
                 }
                 WorkerToUiEvent::FriendsUpdated(friends) => {
-                    self.ui_state.textures.retain(|k,_| !matches!(k,AssetKey::Avatar(id) if !matches!(&friends,crate::models::FriendsListState::Loaded{top_friends,..} if top_friends.iter().any(|f|f.steam_id64==*id))));
+                    let keep_avatar = |k: &AssetKey| {
+                        !matches!(k, AssetKey::Avatar(id) if !matches!(&friends, crate::models::FriendsListState::Loaded { top_friends, .. } if top_friends.iter().any(|f| f.steam_id64 == *id)))
+                    };
+                    self.ui_state.textures.retain(|k, _| keep_avatar(k));
+                    self.pending_assets.retain(|k, _| keep_avatar(k));
                     if let Some(data) = self.ui_state.dashboard.as_mut()
                         && !self.ui_state.demo_mode
                     {
@@ -452,31 +487,6 @@ impl SteamPulseApp {
                     self.ui_state.is_initial_loading = false;
                     self.ui_state.demo_mode = false;
                     self.ui_state.connection_status = ConnectionStatus::Connected;
-                    if self
-                        .ui_state
-                        .dashboard
-                        .as_ref()
-                        .is_none_or(|old| !Arc::ptr_eq(&old.owned_games, &data.owned_games))
-                    {
-                        self.ui_state.owned_game_names.clear();
-                        for game in data.owned_games.iter() {
-                            self.ui_state
-                                .owned_game_names
-                                .insert(game.app_id, game.name.clone());
-                        }
-                    }
-                    for item in data.quick_launch.iter().flatten() {
-                        self.ui_state
-                            .owned_game_names
-                            .entry(item.app_id)
-                            .or_insert_with(|| item.name.clone());
-                    }
-                    for game in &data.last_3_games {
-                        self.ui_state
-                            .owned_game_names
-                            .entry(game.app_id)
-                            .or_insert_with(|| game.name.clone());
-                    }
                     self.ui_state.dashboard = Some(*data);
                     self.ui_state.banners.retain(|b| {
                         !b.title.contains("Unable to reach Steam")
@@ -486,7 +496,11 @@ impl SteamPulseApp {
                     });
                 }
                 WorkerToUiEvent::LocalSteamUpdated(local) => {
-                    self.ui_state.textures.retain(|k,_|!matches!(k,AssetKey::Screenshot(path) if !local.recent_screenshots.iter().take(4).any(|shot|&shot.path==path)));
+                    let keep_shot = |k: &AssetKey| {
+                        !matches!(k, AssetKey::Screenshot(path) if !local.recent_screenshots.iter().take(4).any(|shot| &shot.path == path))
+                    };
+                    self.ui_state.textures.retain(|k, _| keep_shot(k));
+                    self.pending_assets.retain(|k, _| keep_shot(k));
                     self.ui_state.local_steam = *local;
                 }
                 WorkerToUiEvent::Notification(notif) => {
@@ -541,31 +555,31 @@ impl SteamPulseApp {
                     height,
                     rgba,
                 } => {
-                    let image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-                    drop(rgba);
-                    let tex_name = match &key {
-                        AssetKey::ProfileAvatar(sid) => format!("profile_avatar_{sid}"),
-                        AssetKey::Avatar(sid) => format!("avatar_{sid}"),
-                        AssetKey::GameBanner(aid) => format!("banner_{aid}"),
-                        AssetKey::GameCover(aid) => format!("cover_{aid}"),
-                        AssetKey::AchievementIcon(aid, api_name) => {
-                            format!("ach_icon_{aid}_{api_name}")
+                    if !self.window_visible {
+                        if !self.pending_assets.contains_key(&key)
+                            && self.pending_assets.len() >= MAX_PENDING_ASSETS
+                            && let Some(evict) = self.pending_assets.keys().next().cloned()
+                        {
+                            self.pending_assets.remove(&evict);
                         }
-                        AssetKey::Screenshot(path) => {
-                            format!("shot_{}", path.display())
-                        }
-                    };
-                    let tex_opts = TextureOptions {
-                        magnification: egui::TextureFilter::Linear,
-                        minification: egui::TextureFilter::Linear,
-                        wrap_mode: egui::TextureWrapMode::ClampToEdge,
-                        mipmap_mode: Some(egui::TextureFilter::Linear),
-                    };
-                    let handle = ctx.load_texture(tex_name, image, tex_opts);
-                    self.ui_state.textures.insert(key, handle);
+                        self.pending_assets.insert(key, (width, height, rgba));
+                    } else {
+                        upload_asset_texture(ctx, &mut self.ui_state.textures, key, width, height, rgba);
+                    }
                 }
             }
         }
+    }
+
+    fn flush_pending_assets(&mut self, ctx: &egui::Context) {
+        if self.pending_assets.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_assets);
+        for (key, (width, height, rgba)) in pending {
+            upload_asset_texture(ctx, &mut self.ui_state.textures, key, width, height, rgba);
+        }
+        self.pending_assets.shrink_to_fit();
     }
 
     fn handle_intents(
@@ -749,6 +763,7 @@ impl SteamPulseApp {
                     self.ui_state.settings_open = false;
                     self.ui_state.settings_window_pos = None;
                     self.settings_window_styled = false;
+                    self.ui_state.settings_draft.clear_transient_state();
                     self.sync_live_preview_vibrancy(frame);
                     self.sync_viewport_size(ctx);
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -819,8 +834,9 @@ impl SteamPulseApp {
                         self.ui_state.dashboard = None;
                         self.ui_state.local_steam = Default::default();
                         self.ui_state.textures.clear();
+                        self.pending_assets.clear();
+                        self.pending_assets.shrink_to_fit();
                         self.ui_state.banners.clear();
-                        self.ui_state.owned_game_names.clear();
                         self.ui_state.random_game_pick = None;
                         self.ui_state.demo_mode = false;
                         self.ui_state.is_initial_loading = configured;
@@ -838,6 +854,7 @@ impl SteamPulseApp {
                         self.ui_state.settings_open = false;
                         self.ui_state.settings_window_pos = None;
                         self.settings_window_styled = false;
+                        self.ui_state.settings_draft.clear_transient_state();
                     }
                     self.sync_tray_state();
                     self.last_applied_anchor = None;
@@ -860,8 +877,15 @@ impl SteamPulseApp {
                             self.api.clone(),
                             Arc::new(move || repaint.request_repaint()),
                         ) {
-                            Ok(w) => self.worker = Some(w),
+                            Ok(w) => {
+                                self.ui_state
+                                    .settings_draft
+                                    .epic
+                                    .set_runtime_handle(w.runtime_handle());
+                                self.worker = Some(w);
+                            }
                             Err(e) => {
+                                self.ui_state.settings_draft.epic.set_runtime_handle(None);
                                 self.ui_state.is_initial_loading = false;
                                 self.ui_state.connection_status =
                                     ConnectionStatus::Error(e.to_string());
@@ -1039,8 +1063,8 @@ impl SteamPulseApp {
 }
 
 impl eframe::App for SteamPulseApp {
-    // Keep the same GPU texture limit across the main and settings viewports.
-    // A root-only override invalidates shared glyph UVs during nested passes.
+    // MaxTextureSidePlugin caps `max_texture_side` to 2048 px across both root and settings
+    // viewports so shared glyph UVs remain valid without a 16,384 px font atlas.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     }
@@ -1105,6 +1129,7 @@ impl eframe::App for SteamPulseApp {
 
         self.handle_tray_actions(ctx, frame);
         if self.window_visible {
+            self.flush_pending_assets(ctx);
             let cfg = &self.ui_state.config;
             let region = (cfg.show_wishlist_deals && !self.ui_state.demo_mode)
                 .then(|| cfg.store_region.cc());
@@ -1113,6 +1138,7 @@ impl eframe::App for SteamPulseApp {
                     .as_ref()
                     .and_then(WorkerHandle::runtime_handle)
                     .as_ref(),
+                self.api.http_client(),
                 ctx,
                 region,
                 &mut self.ui_state.giveaways,
@@ -1142,14 +1168,16 @@ impl eframe::App for SteamPulseApp {
             self.sync_tray_state();
         }
 
-        // Tick 1s when Now Playing Live Activity timer is active; 5s otherwise.
+        // Tick 1s for Now Playing timer and 5s otherwise while visible; sleep when hidden in tray.
         let has_np = self
             .ui_state
             .dashboard
             .as_ref()
             .and_then(|d| d.now_playing.as_ref())
             .is_some();
-        ctx.request_repaint_after(if has_np {
+        ctx.request_repaint_after(if !self.window_visible {
+            Duration::from_secs(60)
+        } else if has_np {
             Duration::from_secs(1)
         } else {
             Duration::from_secs(5)
@@ -1261,18 +1289,56 @@ fn banner_for_api_error(err: &SteamApiError, has_cached_data: bool, lang: Langua
     }
 }
 
+fn upload_asset_texture(
+    ctx: &egui::Context,
+    textures: &mut std::collections::HashMap<AssetKey, egui::TextureHandle>,
+    key: AssetKey,
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+) {
+    let image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+    drop(rgba);
+    let tex_name = match &key {
+        AssetKey::ProfileAvatar(sid) => format!("profile_avatar_{sid}"),
+        AssetKey::Avatar(sid) => format!("avatar_{sid}"),
+        AssetKey::GameBanner(aid) => format!("banner_{aid}"),
+        AssetKey::GameCover(aid) => format!("cover_{aid}"),
+        AssetKey::AchievementIcon(aid, api_name) => format!("ach_icon_{aid}_{api_name}"),
+        AssetKey::Screenshot(path) => format!("shot_{}", path.display()),
+    };
+    let tex_opts = TextureOptions {
+        magnification: egui::TextureFilter::Linear,
+        minification: egui::TextureFilter::Linear,
+        wrap_mode: egui::TextureWrapMode::ClampToEdge,
+        mipmap_mode: Some(egui::TextureFilter::Linear),
+    };
+    let handle = ctx.load_texture(tex_name, image, tex_opts);
+    textures.insert(key, handle);
+}
+
 fn process_ram() -> String {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::{
-            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
             Threading::GetCurrentProcess,
         };
-        let mut info = PROCESS_MEMORY_COUNTERS::default();
-        let size = std::mem::size_of_val(&info) as u32;
-        // The pseudo-handle is valid in this process and the buffer is exactly size bytes.
-        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut info, size) } != 0 {
-            return format!("{:.1} MiB", info.WorkingSetSize as f64 / 1048576.);
+        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let mut info = PROCESS_MEMORY_COUNTERS_EX {
+            cb: size,
+            ..Default::default()
+        };
+        // SAFETY: the pseudo-handle is valid in this process, `info.cb` matches the
+        // PROCESS_MEMORY_COUNTERS_EX size, and K32GetProcessMemoryInfo accepts the extended layout.
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut info).cast(), size) }
+            != 0
+        {
+            return format!(
+                "{:.1} MiB ({:.1} WS)",
+                info.PrivateUsage as f64 / 1_048_576.0,
+                info.WorkingSetSize as f64 / 1_048_576.0
+            );
         }
     }
     "—".into()

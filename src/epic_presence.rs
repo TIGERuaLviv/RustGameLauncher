@@ -447,9 +447,9 @@ mod native {
         }
     }
 
-    pub fn connect(manual: bool, alive: impl Fn() -> bool) {
-        if let Some(session) = Session::new() {
-            connect_inner(&session.ui, manual, &alive);
+    impl Session {
+        pub fn connect(&self, manual: bool, alive: impl Fn() -> bool) {
+            connect_inner(&self.ui, manual, &alive);
         }
     }
 
@@ -539,8 +539,10 @@ impl Monitor {
                     let already_visible = session
                         .as_mut()
                         .is_some_and(|s| matches!(s.read(), Snapshot::Visible { .. }));
-                    if !stopped && weak.strong_count() > 0 && !already_visible {
-                        native::connect(manual, || {
+                    if !stopped && weak.strong_count() > 0 && !already_visible
+                        && let Some(s) = session.as_ref()
+                    {
+                        s.connect(manual, || {
                             weak.strong_count() > 0 && !stop_thread.0.lock().is_ok_and(|s| *s)
                         });
                     }
@@ -598,7 +600,9 @@ mod tests {
     #[test]
     #[ignore = "requires the signed-in Epic desktop launcher"]
     fn live_epic_connection() {
-        native::connect(true, || true);
+        if let Some(session) = native::Session::new() {
+            session.connect(true, || true);
+        }
         std::thread::sleep(Duration::from_secs(2));
         assert!(
             matches!(read(), Snapshot::Visible { .. }),
