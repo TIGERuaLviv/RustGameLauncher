@@ -27,7 +27,52 @@ fn parse_update_version(current: &str, tag: &str) -> Result<Option<Version>, Err
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn prune_stale_artifacts(dir: &Path, exe_stem: &str) {
+fn parse_pending_pid(mid: &str) -> Option<u32> {
+    if mid.is_empty()
+        || !mid.bytes().all(|b| b.is_ascii_digit())
+        || (mid.len() > 1 && mid.starts_with('0'))
+    {
+        return None;
+    }
+    mid.parse::<u32>().ok().filter(|&pid| pid != 0)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_backup_version(mid: &str) -> Option<Version> {
+    let version = Version::parse(mid).ok()?;
+    (version.pre.is_empty() && version.build.is_empty()).then_some(version)
+}
+
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: OpenProcess returns either null or an owned handle that we close before returning,
+    // and exit_code is a valid stack u32 for GetExitCodeProcess.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            // Conservatively treat access-denied as alive so an elevated/protected update
+            // never loses its staged .pending file.
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code);
+        CloseHandle(handle);
+        ok == 0 || exit_code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn prune_stale_artifacts(dir: &Path, exe_stem: &str, is_pid_active: impl Fn(u32) -> bool) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -38,21 +83,30 @@ fn prune_stale_artifacts(dir: &Path, exe_stem: &str) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(&prefix) {
+        let Some(rest) = name_str.strip_prefix(&prefix) else {
             continue;
-        }
+        };
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
-        if name_str.ends_with(".pending") {
+        if let Some(mid) = rest.strip_suffix(".pending") {
+            let Some(pid) = parse_pending_pid(mid) else {
+                continue;
+            };
+            if pid == std::process::id() || is_pid_active(pid) {
+                continue;
+            }
             let _ = fs::remove_file(&path);
-        } else if name_str.ends_with(".bak") {
+        } else if let Some(mid) = rest.strip_suffix(".bak") {
+            let Some(version) = parse_backup_version(mid) else {
+                continue;
+            };
             let modified = entry
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            backups.push((modified, name_str.to_owned(), path));
+            backups.push((modified, version, path));
         }
     }
     // Keep only the single newest backup file for manual recovery.
@@ -67,7 +121,7 @@ pub fn cleanup_old_backups() {
     if let Ok(current) = std::env::current_exe()
         && let (Some(dir), Some(stem)) = (current.parent(), current.file_stem().and_then(|s| s.to_str()))
     {
-        prune_stale_artifacts(dir, stem);
+        prune_stale_artifacts(dir, stem, is_process_alive);
     }
 }
 
@@ -197,24 +251,56 @@ mod tests {
         let root = dir.path();
         let exe = root.join("steam-pulse.exe");
         let other = root.join("notes.bak");
-        let pending = root.join("steam-pulse.1234.pending");
+        let user_pending = root.join("steam-pulse.notes.pending");
+        let user_bak = root.join("steam-pulse.personal.bak");
+        let prerelease_bak = root.join("steam-pulse.0.2.10-rc.1.bak");
+        let zero_pending = root.join("steam-pulse.0.pending");
+        let leading_zero_pending = root.join("steam-pulse.0123.pending");
+        let self_pending = root.join(format!("steam-pulse.{}.pending", std::process::id()));
+        let active_pending = root.join("steam-pulse.999991.pending");
+        let dead_pending = root.join("steam-pulse.1234.pending");
         let bak_old = root.join("steam-pulse.0.2.3.bak");
         let bak_new = root.join("steam-pulse.0.2.9.bak");
 
-        fs::write(&exe, b"current").unwrap();
-        fs::write(&other, b"keep").unwrap();
-        fs::write(&pending, b"stale").unwrap();
+        for file in [
+            &exe,
+            &other,
+            &user_pending,
+            &user_bak,
+            &prerelease_bak,
+            &zero_pending,
+            &leading_zero_pending,
+            &self_pending,
+            &active_pending,
+            &dead_pending,
+        ] {
+            fs::write(file, b"data").unwrap();
+        }
         fs::write(&bak_old, b"old").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         fs::write(&bak_new, b"new").unwrap();
 
-        prune_stale_artifacts(root, "steam-pulse");
+        prune_stale_artifacts(root, "steam-pulse", |pid| pid == 999991);
 
         assert!(exe.exists());
         assert!(other.exists());
-        assert!(!pending.exists());
+        assert!(user_pending.exists());
+        assert!(user_bak.exists());
+        assert!(prerelease_bak.exists());
+        assert!(zero_pending.exists());
+        assert!(leading_zero_pending.exists());
+        assert!(self_pending.exists());
+        assert!(active_pending.exists());
+        assert!(!dead_pending.exists());
         assert!(!bak_old.exists());
         assert!(bak_new.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn is_process_alive_reports_self_and_rejects_zero() {
+        assert!(is_process_alive(std::process::id()));
+        assert!(!is_process_alive(0));
     }
 
     #[test]

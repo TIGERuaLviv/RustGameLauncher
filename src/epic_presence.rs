@@ -471,8 +471,8 @@ pub fn read() -> Snapshot {
     }
 }
 
-const POLL_INTERVAL: Duration = Duration::from_secs(5);
-const FRESHNESS_WINDOW: Duration = Duration::from_secs(15);
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const FRESHNESS_WINDOW: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
 pub struct Monitor {
@@ -492,6 +492,11 @@ impl Monitor {
             }
             signal.1.notify_all();
         }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_active();
+        self.manual = false;
     }
 
     pub fn reconnect(&mut self) {
@@ -688,5 +693,26 @@ mod tests {
         assert_eq!(monitor.update(&ctx, true, false), Snapshot::Unavailable);
         monitor.update(&ctx, false, false);
         assert!(monitor.data.is_none());
+    }
+    #[test]
+    fn hiding_widget_stops_polling_thread_promptly() {
+        let mut monitor = Monitor::default();
+        let ctx = egui::Context::default();
+        monitor.update(&ctx, true, false);
+        let stop = Arc::clone(monitor.stop_signal.as_ref().expect("polling started"));
+        assert!(monitor.data.is_some());
+        assert!(!*stop.0.lock().unwrap());
+
+        let snap = monitor.update(&ctx, false, true);
+        assert_eq!(snap, Snapshot::Looking);
+        assert!(monitor.data.is_none());
+        assert!(monitor.stop_signal.is_none());
+        assert!(*stop.0.lock().unwrap());
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Arc::strong_count(&stop) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(Arc::strong_count(&stop), 1);
     }
 }

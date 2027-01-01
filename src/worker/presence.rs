@@ -17,20 +17,16 @@ pub(super) fn poll_delay(
     if !cfg.show_friends_block && !wants_notifications {
         return None;
     }
+    if visible {
+        return Some(Duration::from_secs(if private { 60 } else { 3 }));
+    }
+    if !wants_notifications {
+        return None;
+    }
     if private {
         return Some(Duration::from_secs(60));
     }
-    if visible && !gaming {
-        return Some(Duration::from_secs(3));
-    }
-    if gaming {
-        return Some(Duration::from_secs(if visible { 15 } else { 30 }));
-    }
-    if wants_notifications {
-        Some(Duration::from_secs(20))
-    } else {
-        None
-    }
+    Some(Duration::from_secs(if gaming { 30 } else { 20 }))
 }
 
 pub(super) async fn poll(
@@ -215,14 +211,17 @@ mod tests {
     fn poll_delay_adapts_to_visibility_gaming_privacy_and_settings() {
         let mut cfg = base_cfg();
         assert_eq!(poll_delay(&cfg, true, false, false), Some(Duration::from_secs(3)));
-        assert_eq!(poll_delay(&cfg, true, true, false), Some(Duration::from_secs(15)));
+        assert_eq!(poll_delay(&cfg, true, true, false), Some(Duration::from_secs(3)));
+        assert_eq!(poll_delay(&cfg, true, true, true), Some(Duration::from_secs(60)));
         assert_eq!(poll_delay(&cfg, false, true, false), Some(Duration::from_secs(30)));
         assert_eq!(poll_delay(&cfg, false, false, false), Some(Duration::from_secs(20)));
         assert_eq!(poll_delay(&cfg, true, false, true), Some(Duration::from_secs(60)));
 
         cfg.notify_enabled = false;
         assert_eq!(poll_delay(&cfg, false, false, false), None);
+        assert_eq!(poll_delay(&cfg, false, true, false), None);
         assert_eq!(poll_delay(&cfg, true, false, false), Some(Duration::from_secs(3)));
+        assert_eq!(poll_delay(&cfg, true, true, false), Some(Duration::from_secs(3)));
 
         cfg.show_friends_block = false;
         assert_eq!(poll_delay(&cfg, true, false, false), None);

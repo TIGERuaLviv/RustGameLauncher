@@ -255,6 +255,13 @@ impl SteamPulseApp {
     }
 
     fn sync_tray_state(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.set_visible(self.window_visible);
+        }
+        if !self.window_visible {
+            self.epic_monitor.stop();
+            self.ui_state.epic_presence = crate::epic_presence::Snapshot::Looking;
+        }
         self.tray.sync_state(
             self.window_visible,
             self.ui_state.config.window_pin_mode,
