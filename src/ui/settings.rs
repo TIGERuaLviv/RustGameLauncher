@@ -666,7 +666,14 @@ fn render_account_tab(
             "Diagnostics"
         },
     );
-    ui.small(&draft.diagnostics);
+    ui.add(
+        egui::Label::new(
+            RichText::new(&draft.diagnostics)
+                .small()
+                .color(Palette::TEXT_SECONDARY),
+        )
+        .wrap(),
+    );
     ui.checkbox(
         &mut draft.config.auto_update,
         if uk {

@@ -73,6 +73,7 @@ pub struct SteamPulseApp {
     last_applied_dwm_blur: Option<bool>,
     last_applied_hotkey: Option<QuickPeekHotkey>,
     last_applied_anchor: Option<(Option<usize>, MonitorAnchor, u16, LayoutMode, u32, u32)>,
+    last_diagnostics_refresh: Option<(Instant, Language, u64)>,
     lucky_roll_counter: u64,
 }
 
@@ -241,6 +242,7 @@ impl SteamPulseApp {
             last_applied_dwm_blur: None,
             last_applied_hotkey: None,
             last_applied_anchor: None,
+            last_diagnostics_refresh: None,
             lucky_roll_counter: 1,
         }
     }
@@ -417,35 +419,42 @@ impl SteamPulseApp {
         }
     }
 
+    fn refresh_diagnostics(&mut self) {
+        let lang = self.ui_state.effective_config().language;
+        let cache_bytes = self.cache_bytes;
+        let should_refresh = self.ui_state.settings_draft.diagnostics.is_empty()
+            || !matches!(
+                self.last_diagnostics_refresh,
+                Some((ts, prev_lang, prev_cache))
+                    if prev_lang == lang
+                        && prev_cache == cache_bytes
+                        && ts.elapsed() < Duration::from_secs(1)
+            );
+        if !should_refresh {
+            return;
+        }
+        let last = self
+            .ui_state
+            .dashboard
+            .as_ref()
+            .and_then(|d| chrono::DateTime::from_timestamp(d.fetched_at_utc, 0))
+            .map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%H:%M:%S")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "—".into());
+        let ram = process_ram();
+        self.ui_state.settings_draft.diagnostics = format_diagnostics(lang, &ram, cache_bytes, &last);
+        self.last_diagnostics_refresh = Some((Instant::now(), lang, cache_bytes));
+    }
+
     fn handle_worker_events(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let Some(worker) = &self.worker else {
             return;
         };
         worker.set_visible(self.window_visible);
         let lang = self.ui_state.config.language;
-        if self.ui_state.settings_open {
-            let last = self
-                .ui_state
-                .dashboard
-                .as_ref()
-                .and_then(|d| chrono::DateTime::from_timestamp(d.fetched_at_utc, 0))
-                .map(|t| {
-                    t.with_timezone(&chrono::Local)
-                        .format("%H:%M:%S")
-                        .to_string()
-                })
-                .unwrap_or_else(|| "—".into());
-            let (cache, sync) = if lang == Language::Ukrainian {
-                ("Кеш", "Синхронізація")
-            } else {
-                ("Cache", "Sync")
-            };
-            self.ui_state.settings_draft.diagnostics = format!(
-                "RAM {}  ·  {cache} {:.1} MiB  ·  {sync} {last}",
-                process_ram(),
-                self.cache_bytes as f64 / 1048576.
-            );
-        }
         for evt in worker.drain_events() {
             match evt {
                 WorkerToUiEvent::SyncStarted { silent } => {
@@ -1118,6 +1127,7 @@ impl eframe::App for SteamPulseApp {
         }
 
         if self.ui_state.settings_open {
+            self.refresh_diagnostics();
             let title = settings_window_title(self.ui_state.settings_draft.config.language);
             if (!self.settings_window_styled || self.last_settings_title != title)
                 && self.platform.style_secondary_window(&title)
@@ -1317,29 +1327,161 @@ fn upload_asset_texture(
     textures.insert(key, handle);
 }
 
-fn process_ram() -> String {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::{
-            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
-            Threading::GetCurrentProcess,
-        };
-        let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        let mut info = PROCESS_MEMORY_COUNTERS_EX {
-            cb: size,
-            ..Default::default()
-        };
-        // SAFETY: the pseudo-handle is valid in this process, `info.cb` matches the
-        // PROCESS_MEMORY_COUNTERS_EX size, and K32GetProcessMemoryInfo accepts the extended layout.
-        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut info).cast(), size) }
-            != 0
-        {
-            return format!(
-                "{:.1} MiB ({:.1} WS)",
-                info.PrivateUsage as f64 / 1_048_576.0,
-                info.WorkingSetSize as f64 / 1_048_576.0
-            );
-        }
+/// Snapshot of Windows process memory counters reported in Diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessRamCounters {
+    /// Private working set from `PROCESS_MEMORY_COUNTERS_EX2`, when available and non-zero.
+    pub private_ws_bytes: Option<usize>,
+    /// Total working set (`WorkingSetSize`).
+    pub total_ws_bytes: usize,
+    /// Private commit (`PrivateUsage`).
+    pub commit_bytes: usize,
+}
+
+/// Formats process memory counters separately as private WS, total WS, and commit.
+///
+/// Falls back to total WS and commit only when `private_ws_bytes` is `None` or zero.
+#[must_use]
+pub fn format_process_ram(counters: Option<ProcessRamCounters>) -> String {
+    let Some(c) = counters else {
+        return "—".into();
+    };
+    const MIB: f64 = 1_048_576.0;
+    let total_ws = c.total_ws_bytes as f64 / MIB;
+    let commit = c.commit_bytes as f64 / MIB;
+    match c.private_ws_bytes {
+        Some(pws) if pws > 0 => format!(
+            "private WS {:.1} · total WS {total_ws:.1} · commit {commit:.1} MiB",
+            pws as f64 / MIB,
+        ),
+        _ => format!("total WS {total_ws:.1} · commit {commit:.1} MiB"),
     }
-    "—".into()
+}
+
+/// Formats the two-line Settings Diagnostics string so counters fit cleanly at 100–150% scaling.
+#[must_use]
+pub fn format_diagnostics(lang: Language, ram: &str, cache_bytes: u64, last_sync: &str) -> String {
+    let (cache, sync) = if lang == Language::Ukrainian {
+        ("Кеш", "Синхронізація")
+    } else {
+        ("Cache", "Sync")
+    };
+    format!(
+        "RAM: {ram}\n{cache} {:.1} MiB · {sync} {last_sync}",
+        cache_bytes as f64 / 1_048_576.0
+    )
+}
+
+#[cfg(windows)]
+fn query_process_ram() -> Option<ProcessRamCounters> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
+        },
+        Threading::GetCurrentProcess,
+    };
+
+    let ex2_size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+    let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: ex2_size,
+        ..Default::default()
+    };
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle, `ex2.cb` equals `ex2_size`,
+    // and K32GetProcessMemoryInfo accepts PROCESS_MEMORY_COUNTERS_EX2 when `cb` matches its size.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut ex2).cast(), ex2_size) }
+        != 0
+        && ex2.PrivateWorkingSetSize > 0
+    {
+        return Some(ProcessRamCounters {
+            private_ws_bytes: Some(ex2.PrivateWorkingSetSize),
+            total_ws_bytes: ex2.WorkingSetSize,
+            commit_bytes: ex2.PrivateUsage,
+        });
+    }
+
+    let ex_size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let mut ex = PROCESS_MEMORY_COUNTERS_EX {
+        cb: ex_size,
+        ..Default::default()
+    };
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle, `ex.cb` equals `ex_size`,
+    // and K32GetProcessMemoryInfo accepts PROCESS_MEMORY_COUNTERS_EX when `cb` matches its size.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut ex).cast(), ex_size) } != 0 {
+        return Some(ProcessRamCounters {
+            private_ws_bytes: None,
+            total_ws_bytes: ex.WorkingSetSize,
+            commit_bytes: ex.PrivateUsage,
+        });
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn query_process_ram() -> Option<ProcessRamCounters> {
+    None
+}
+
+fn process_ram() -> String {
+    format_process_ram(query_process_ram())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1_048_576;
+
+    #[test]
+    fn format_process_ram_distinguishes_ex2_and_ex_fallback() {
+        assert_eq!(format_process_ram(None), "—");
+
+        let ex2 = format_process_ram(Some(ProcessRamCounters {
+            private_ws_bytes: Some(54 * MIB + 819 * 1024),
+            total_ws_bytes: 96 * MIB + 409 * 1024,
+            commit_bytes: 98 * MIB + 307 * 1024,
+        }));
+        assert_eq!(ex2, "private WS 54.8 · total WS 96.4 · commit 98.3 MiB");
+
+        let ex2_zero = format_process_ram(Some(ProcessRamCounters {
+            private_ws_bytes: Some(0),
+            total_ws_bytes: 96 * MIB + 409 * 1024,
+            commit_bytes: 98 * MIB + 307 * 1024,
+        }));
+        assert_eq!(ex2_zero, "total WS 96.4 · commit 98.3 MiB");
+        assert!(!ex2_zero.contains("private WS"));
+
+        let ex = format_process_ram(Some(ProcessRamCounters {
+            private_ws_bytes: None,
+            total_ws_bytes: 100 * MIB,
+            commit_bytes: 112 * MIB + 512 * 1024,
+        }));
+        assert_eq!(ex, "total WS 100.0 · commit 112.5 MiB");
+    }
+
+    #[test]
+    fn format_diagnostics_uses_two_lines_for_en_and_uk() {
+        let ram = "private WS 54.8 · total WS 96.4 · commit 98.3 MiB";
+        let en = format_diagnostics(Language::English, ram, 2 * 1_048_576, "23:45:10");
+        assert_eq!(
+            en,
+            "RAM: private WS 54.8 · total WS 96.4 · commit 98.3 MiB\nCache 2.0 MiB · Sync 23:45:10"
+        );
+        let uk = format_diagnostics(Language::Ukrainian, ram, 2 * 1_048_576, "23:45:10");
+        assert_eq!(
+            uk,
+            "RAM: private WS 54.8 · total WS 96.4 · commit 98.3 MiB\nКеш 2.0 MiB · Синхронізація 23:45:10"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ex2_struct_layout_extends_ex() {
+        use windows_sys::Win32::System::ProcessStatus::{
+            PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
+        };
+        assert!(
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>()
+                > std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>()
+        );
+    }
 }
