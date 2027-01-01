@@ -1500,3 +1500,105 @@ fn quick_launch_count_is_independent_and_pinned_epic_launches() {
     h.get_by_label("Friend Marc");
     assert!(h.query_by_label("Quick Launch Empty Slot 12").is_none());
 }
+
+#[test]
+fn diagnostics_ram_label_fits_at_100_125_and_150_scaling() {
+    use steam_pulse::app::{ProcessRamCounters, format_diagnostics, format_process_ram};
+    use steam_pulse::ui::settings::SETTINGS_WINDOW_WIDTH;
+
+    let mib = 1_048_576_usize;
+    let ex2_ram = format_process_ram(Some(ProcessRamCounters {
+        private_ws_bytes: Some(124 * mib + 819 * 1024),
+        total_ws_bytes: 218 * mib + 409 * 1024,
+        commit_bytes: 235 * mib + 614 * 1024,
+    }));
+    let ex_ram = format_process_ram(Some(ProcessRamCounters {
+        private_ws_bytes: None,
+        total_ws_bytes: 218 * mib + 409 * 1024,
+        commit_bytes: 235 * mib + 614 * 1024,
+    }));
+
+    for &scale in &[1.0_f32, 1.25, 1.5] {
+        for lang in [Language::English, Language::Ukrainian] {
+            for ram in [&ex2_ram, &ex_ram] {
+                let diag = format_diagnostics(lang, ram, 12 * 1_048_576, "23:59:59");
+                let checkbox_label = if lang == Language::Ukrainian {
+                    "Підписані оновлення з GitHub під час запуску"
+                } else {
+                    "Signed GitHub updates on startup"
+                };
+
+                // Check 1: OS DPI scaling (`pixels_per_point`).
+                let mut state = UiState::new(AppConfig {
+                    language: lang,
+                    ..Default::default()
+                });
+                state.enter_demo_mode();
+                state.open_settings(false);
+                state.settings_draft.diagnostics = diag.clone();
+                let mut h = Harness::builder()
+                    .with_size(Vec2::new(SETTINGS_WINDOW_WIDTH, 900.0))
+                    .with_pixels_per_point(scale)
+                    .build_ui_state(
+                        |ui, state| {
+                            let emitted = render_root_ui(ui, &mut state.ui);
+                            state.intents.extend(emitted);
+                        },
+                        TestHarnessState {
+                            ui: state,
+                            intents: Vec::new(),
+                        },
+                    );
+                h.run();
+                let diag_rect = h.get_by_label(diag.as_str()).rect();
+                let checkbox_rect = h.get_by_label(checkbox_label).rect();
+                assert!(
+                    diag_rect.width() > 0.0 && diag_rect.height() > 0.0,
+                    "empty diagnostics rect at scale={scale} lang={lang:?}"
+                );
+                assert!(
+                    diag_rect.max.x <= SETTINGS_WINDOW_WIDTH + 0.5,
+                    "diagnostics overflowed horizontally at scale={scale} lang={lang:?}: {diag_rect:?}"
+                );
+                assert!(
+                    diag_rect.max.y <= checkbox_rect.min.y + 1.0,
+                    "diagnostics overlapped checkbox at scale={scale} lang={lang:?}: diag={diag_rect:?} cb={checkbox_rect:?}"
+                );
+
+                // Check 2: in-app zoom scaling (`ctx.set_zoom_factor`).
+                let mut zoom_state = UiState::new(AppConfig {
+                    language: lang,
+                    ..Default::default()
+                });
+                zoom_state.enter_demo_mode();
+                zoom_state.open_settings(false);
+                zoom_state.settings_draft.diagnostics = diag.clone();
+                let mut zh = Harness::builder()
+                    .with_size(Vec2::new(SETTINGS_WINDOW_WIDTH * scale, 900.0 * scale))
+                    .with_pixels_per_point(1.0)
+                    .build_ui_state(
+                        move |ui, state| {
+                            ui.ctx().set_zoom_factor(scale);
+                            let emitted = render_root_ui(ui, &mut state.ui);
+                            state.intents.extend(emitted);
+                        },
+                        TestHarnessState {
+                            ui: zoom_state,
+                            intents: Vec::new(),
+                        },
+                    );
+                zh.run();
+                let z_diag_rect = zh.get_by_label(diag.as_str()).rect();
+                let z_checkbox_rect = zh.get_by_label(checkbox_label).rect();
+                assert!(
+                    z_diag_rect.max.x <= SETTINGS_WINDOW_WIDTH + 0.5,
+                    "zoom diagnostics overflowed at scale={scale} lang={lang:?}: {z_diag_rect:?}"
+                );
+                assert!(
+                    z_diag_rect.max.y <= z_checkbox_rect.min.y + 1.0,
+                    "zoom diagnostics overlapped checkbox at scale={scale} lang={lang:?}: diag={z_diag_rect:?} cb={z_checkbox_rect:?}"
+                );
+            }
+        }
+    }
+}

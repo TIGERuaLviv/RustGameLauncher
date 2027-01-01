@@ -203,6 +203,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
+    ctx.add_plugin(MaxTextureSidePlugin);
+    visuals.text_options.subpixel_binning = false;
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
@@ -214,14 +216,187 @@ pub fn apply_theme(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Dark, style);
 
     load_cyrillic_font(ctx);
+    #[cfg(target_os = "windows")]
+    ctx.add_font_provider(std::sync::Arc::new(LazyWindowsFontProvider::default()));
+}
+
+/// Hard cap applied to `RawInput::max_texture_side` on every viewport so the font atlas
+/// never expands to 16,384 px wide while keeping root and Settings glyph UVs identical.
+pub const MAX_FONT_ATLAS_SIDE: usize = 2048;
+
+struct MaxTextureSidePlugin;
+
+impl egui::Plugin for MaxTextureSidePlugin {
+    fn debug_name(&self) -> &'static str {
+        "steam_pulse_max_texture_side"
+    }
+
+    fn input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        let capped = input
+            .max_texture_side
+            .map_or(MAX_FONT_ATLAS_SIDE, |side| side.min(MAX_FONT_ATLAS_SIDE));
+        input.max_texture_side = Some(capped);
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct MappedFont {
+    view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+}
+
+#[cfg(target_os = "windows")]
+impl MappedFont {
+    fn open(path: &std::path::Path) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+        };
+
+        let file = std::fs::File::open(path).ok()?;
+        let len_u64 = file.metadata().ok()?.len();
+        if len_u64 == 0 || len_u64 > 64 * 1024 * 1024 {
+            return None;
+        }
+        let len = usize::try_from(len_u64).ok()?;
+        // SAFETY: `file` is open for reading for the duration of CreateFileMappingW;
+        // the mapping handle is closed immediately after MapViewOfFile, while Windows
+        // keeps the read-only section alive until UnmapViewOfFile in Drop.
+        unsafe {
+            let mapping = CreateFileMappingW(
+                file.as_raw_handle().cast(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            if mapping.is_null() {
+                return None;
+            }
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len);
+            CloseHandle(mapping);
+            if view.Value.is_null() {
+                return None;
+            }
+            Some(Self { view, len })
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl AsRef<[u8]> for MappedFont {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `self.view.Value` points to an immutable read-only mapping of `self.len` bytes
+        // that stays valid until Drop calls UnmapViewOfFile.
+        unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>(), self.len) }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for MappedFont {
+    fn drop(&mut self) {
+        // SAFETY: `self.view` was returned non-null by MapViewOfFile and is unmapped exactly once.
+        unsafe {
+            windows_sys::Win32::System::Memory::UnmapViewOfFile(self.view);
+        }
+    }
+}
+
+// SAFETY: System fonts under C:\Windows\Fonts\ are read-only immutable mappings.
+#[cfg(target_os = "windows")]
+unsafe impl Send for MappedFont {}
+// SAFETY: Shared immutable byte slice access is safe across threads.
+#[cfg(target_os = "windows")]
+unsafe impl Sync for MappedFont {}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn fallback_font_candidates(ch: char) -> &'static [(&'static str, &'static str)] {
+    match ch {
+        '\u{2000}'..='\u{2BFF}' | '\u{FE00}'..='\u{FE0F}' | '\u{1F000}'..='\u{1FAFF}' => &[
+            ("segoe_emoji", "seguiemj.ttf"),
+            ("segoe_sym", "seguisym.ttf"),
+        ],
+        '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' => {
+            &[("yu_gothic", "YuGothR.ttc"), ("msyh", "msyh.ttc")]
+        }
+        '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' => {
+            &[("malgun", "malgun.ttf")]
+        }
+        '\u{2E80}'..='\u{303F}'
+        | '\u{3400}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FF00}'..='\u{FFEF}' => &[("msyh", "msyh.ttc"), ("yu_gothic", "YuGothR.ttc")],
+        '\u{0590}'..='\u{06FF}' | '\u{0900}'..='\u{0E7F}' => &[
+            ("nirmala", "Nirmala.ttf"),
+            ("tahoma", "tahoma.ttf"),
+            ("arial", "arial.ttf"),
+        ],
+        _ => &[("segoe_sym", "seguisym.ttf"), ("arial", "arial.ttf")],
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn load_font_data(path: &std::path::Path) -> Option<egui::FontData> {
+    if let Some(mapped) = MappedFont::open(path) {
+        return Some(egui::FontData::from_blob(std::sync::Arc::new(mapped), 0));
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(egui::FontData::from_owned(bytes))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn load_font_data(path: &std::path::Path) -> Option<egui::FontData> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(egui::FontData::from_owned(bytes))
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct LazyWindowsFontProvider {
+    attempted: std::sync::Mutex<std::collections::HashSet<&'static str>>,
+}
+
+#[cfg(target_os = "windows")]
+impl egui::epaint::text::FontProvider for LazyWindowsFontProvider {
+    fn font_for(
+        &self,
+        request: &egui::epaint::text::FallbackRequest<'_>,
+    ) -> Option<egui::epaint::text::FontInsert> {
+        let ch = request.cluster.chars().next()?;
+        for &(name, filename) in fallback_font_candidates(ch) {
+            let mut attempted = self
+                .attempted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !attempted.insert(name) {
+                continue;
+            }
+            drop(attempted);
+            let path = std::path::Path::new(r"C:\Windows\Fonts").join(filename);
+            if let Some(data) = load_font_data(&path) {
+                return Some(egui::epaint::text::FontInsert::new(
+                    name,
+                    data,
+                    vec![egui::epaint::text::InsertFontFamily {
+                        family: egui::FontFamily::Proportional,
+                        priority: egui::epaint::text::FontPriority::Lowest,
+                    }],
+                ));
+            }
+        }
+        None
+    }
 }
 
 #[cfg(target_os = "windows")]
 fn load_cyrillic_font(ctx: &egui::Context) {
-    let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") else {
+    let path = std::path::Path::new(r"C:\Windows\Fonts\segoeui.ttf");
+    let Some(data) = load_font_data(path) else {
         return;
     };
-    install_primary_font(ctx, "segoe_ui", bytes);
+    install_primary_font(ctx, "segoe_ui", data);
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -241,23 +416,35 @@ fn load_cyrillic_font(ctx: &egui::Context) {
         ),
     ];
     for (name, path) in CANDIDATES {
-        if let Ok(bytes) = std::fs::read(path) {
-            install_primary_font(ctx, name, bytes);
+        if let Some(data) = load_font_data(std::path::Path::new(path)) {
+            install_primary_font(ctx, name, data);
             return;
         }
     }
 }
 
-fn install_primary_font(ctx: &egui::Context, name: &str, bytes: Vec<u8>) {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        name.to_owned(),
-        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-    );
-    if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-        list.insert(0, name.to_owned());
+fn build_minimal_font_definitions(name: &str, data: egui::FontData) -> egui::FontDefinitions {
+    let defaults = egui::FontDefinitions::default();
+    let mut fonts = egui::FontDefinitions::empty();
+    fonts
+        .font_data
+        .insert(name.to_owned(), std::sync::Arc::new(data));
+    let mut chain = vec![name.to_owned()];
+    if let Some((icon_key, icon_data)) = defaults.font_data.get_key_value("egui-icons") {
+        fonts
+            .font_data
+            .insert(icon_key.clone(), std::sync::Arc::clone(icon_data));
+        chain.push(icon_key.clone());
     }
-    ctx.set_fonts(fonts);
+    fonts
+        .families
+        .insert(egui::FontFamily::Proportional, chain.clone());
+    fonts.families.insert(egui::FontFamily::Monospace, chain);
+    fonts
+}
+
+fn install_primary_font(ctx: &egui::Context, name: &str, data: egui::FontData) {
+    ctx.set_fonts(build_minimal_font_definitions(name, data));
 }
 
 /// Returns the matching outer corner radius (`8px` for Win11 `DWMWCP_ROUND`, `22px` otherwise).
@@ -956,4 +1143,77 @@ pub fn apply_accent_visuals(ctx: &egui::Context, accent: AccentPalette) {
         );
         style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, accent.primary);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_texture_side_plugin_caps_root_and_secondary_viewports() {
+        let ctx = egui::Context::default();
+        ctx.add_plugin(MaxTextureSidePlugin);
+
+        let check_pass = |input_side: Option<usize>, expected: usize| {
+            let mut raw = egui::RawInput {
+                max_texture_side: input_side,
+                ..Default::default()
+            };
+            ctx.begin_pass(raw);
+            let actual = ctx.input(|i| i.max_texture_side);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            assert_eq!(actual, expected);
+
+            // Second pass with a secondary viewport ID exercises the same plugin hook.
+            let secondary_id = egui::ViewportId::from_hash_of("settings_test_vp");
+            raw = egui::RawInput {
+                viewport_id: secondary_id,
+                max_texture_side: input_side,
+                ..Default::default()
+            };
+            raw.viewports.insert(secondary_id, Default::default());
+            ctx.begin_pass(raw);
+            let actual_secondary = ctx.input(|i| i.max_texture_side);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            assert_eq!(actual_secondary, expected);
+        };
+
+        check_pass(Some(16_384), MAX_FONT_ATLAS_SIDE);
+        check_pass(None, MAX_FONT_ATLAS_SIDE);
+        check_pass(Some(1024), 1024);
+    }
+
+    #[test]
+    fn minimal_font_definitions_drops_unused_default_fonts() {
+        let defs = build_minimal_font_definitions("segoe_ui", egui::FontData::from_static(&[]));
+        assert!(defs.font_data.contains_key("segoe_ui"));
+        assert!(!defs.font_data.contains_key("Ubuntu-Light"));
+        assert!(!defs.font_data.contains_key("Hack"));
+        assert_eq!(
+            defs.families
+                .get(&egui::FontFamily::Proportional)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("segoe_ui")
+        );
+        assert_eq!(
+            defs.families
+                .get(&egui::FontFamily::Monospace)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some("segoe_ui")
+        );
+    }
+
+    #[test]
+    fn fallback_font_candidates_route_scripts_lazily() {
+        assert_eq!(fallback_font_candidates('🎮')[0].1, "seguiemj.ttf");
+        assert_eq!(fallback_font_candidates('あ')[0].1, "YuGothR.ttc");
+        assert_eq!(fallback_font_candidates('한')[0].1, "malgun.ttf");
+        assert_eq!(fallback_font_candidates('漢')[0].1, "msyh.ttc");
+        assert_eq!(fallback_font_candidates('م')[0].1, "Nirmala.ttf");
+        assert_eq!(fallback_font_candidates('Ω')[0].1, "seguisym.ttf");
+    }
 }

@@ -148,7 +148,7 @@ pub fn icon(path: &Path) -> Option<egui::ColorImage> {
     use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
     use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
     let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    const N: i32 = 128;
+    const N: i32 = 96;
     let mut icon = null_mut();
     let mut pixels = null_mut();
     let info = BITMAPINFO {

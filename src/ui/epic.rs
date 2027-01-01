@@ -7,7 +7,11 @@ use std::sync::{Arc, OnceLock};
 pub struct Library {
     pub ready: Option<Arc<OnceLock<Vec<Game>>>>,
     icons: Arc<std::sync::Mutex<std::collections::HashMap<String, Option<egui::TextureHandle>>>>,
+    runtime: Option<tokio::runtime::Handle>,
+    active_icon_jobs: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+const MAX_CONCURRENT_EPIC_ICONS: usize = 2;
 
 impl std::fmt::Debug for Library {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -18,6 +22,10 @@ impl std::fmt::Debug for Library {
 }
 
 impl Library {
+    pub fn set_runtime_handle(&mut self, handle: Option<tokio::runtime::Handle>) {
+        self.runtime = handle;
+    }
+
     pub fn scan(&mut self, ctx: &egui::Context) {
         if self.ready.is_some() {
             return;
@@ -25,11 +33,19 @@ impl Library {
         let result = Arc::new(OnceLock::new());
         self.ready = Some(result.clone());
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = result.set(crate::epic::installed());
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-            ctx.request_repaint_of(super::settings::settings_viewport_id());
-        });
+        if let Some(handle) = &self.runtime {
+            handle.spawn_blocking(move || {
+                let _ = result.set(crate::epic::installed());
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                ctx.request_repaint_of(super::settings::settings_viewport_id());
+            });
+        } else {
+            std::thread::spawn(move || {
+                let _ = result.set(crate::epic::installed());
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                ctx.request_repaint_of(super::settings::settings_viewport_id());
+            });
+        }
     }
     pub fn games(&self) -> &[Game] {
         self.ready
@@ -45,28 +61,51 @@ impl Library {
         if icons.len() >= crate::config::QUICK_LAUNCH_SLOT_COUNT + crate::config::MAX_PINNED_GAMES {
             icons.clear();
         }
+        let prev = self
+            .active_icon_jobs
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_EPIC_ICONS {
+            self.active_icon_jobs
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            return None;
+        }
         icons.insert(game.id.clone(), None);
+        drop(icons);
         let cache = self.icons.clone();
+        let active = self.active_icon_jobs.clone();
         let ctx = ctx.clone();
         let game = game.clone();
-        std::thread::spawn(move || {
-            if let Some(image) = crate::epic::icon(&game.executable) {
-                let tex = ctx.load_texture(
+        let job = move || {
+            struct ActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
+            }
+            let _guard = ActiveGuard(active);
+            let loaded = crate::epic::icon(&game.executable).map(|image| {
+                ctx.load_texture(
                     format!("epic-{}", game.id),
                     image,
                     egui::TextureOptions {
                         mipmap_mode: Some(egui::TextureFilter::Linear),
                         ..egui::TextureOptions::LINEAR
                     },
-                );
-                if let Ok(mut map) = cache.lock()
-                    && let Some(slot) = map.get_mut(&game.id)
-                {
-                    *slot = Some(tex);
-                }
-                ctx.request_repaint();
+                )
+            });
+            if let Ok(mut map) = cache.lock()
+                && let Some(tex) = loaded
+                && let Some(slot) = map.get_mut(&game.id)
+            {
+                *slot = Some(tex);
             }
-        });
+            ctx.request_repaint();
+        };
+        if let Some(handle) = &self.runtime {
+            handle.spawn_blocking(job);
+        } else {
+            std::thread::spawn(job);
+        }
         None
     }
 }

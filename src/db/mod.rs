@@ -120,8 +120,9 @@ impl PulseDb {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA cache_size = -512;
-             PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -256;
+             PRAGMA mmap_size = 0;
+             PRAGMA journal_size_limit = 2097152;
              PRAGMA foreign_keys = ON;",
         )?;
 
@@ -137,10 +138,7 @@ impl PulseDb {
     pub fn open_in_memory() -> Result<Self, DbError> {
         let mut conn = Connection::open_in_memory()?;
         conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
-        conn.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA foreign_keys = ON;",
-        )?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
 
         migrate(&mut conn)?;
 
@@ -187,6 +185,12 @@ impl PulseDb {
     pub fn checkpoint_wal(&self) -> Result<(), DbError> {
         self.conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    /// Releases non-essential SQLite page-cache and pager heap memory.
+    pub fn shrink_memory(&self) -> Result<(), DbError> {
+        self.conn.execute_batch("PRAGMA shrink_memory;")?;
         Ok(())
     }
 

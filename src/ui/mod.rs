@@ -90,7 +90,6 @@ pub struct UiState {
     pub banners: Vec<UiBanner>,
     pub toast: Option<(String, Instant)>,
     pub textures: HashMap<AssetKey, egui::TextureHandle>,
-    pub owned_game_names: HashMap<u32, String>,
     pub settings_open: bool,
     pub settings_window_pos: Option<egui::Pos2>,
     pub settings_draft: SettingsDraft,
@@ -135,7 +134,6 @@ impl UiState {
             banners: Vec::new(),
             toast: None,
             textures: HashMap::new(),
-            owned_game_names: HashMap::new(),
             settings_open: false,
             settings_window_pos: None,
             settings_draft: draft,
@@ -152,6 +150,34 @@ impl UiState {
             theme_applied: false,
             last_applied_accent: None,
         }
+    }
+
+    /// Marks the global theme/fonts as already installed (e.g. from `SteamPulseApp::new`).
+    pub fn mark_theme_applied(&mut self) {
+        self.theme_applied = true;
+    }
+
+    /// Looks up a game name directly from the loaded dashboard without duplicating the library map.
+    #[must_use]
+    pub fn game_name(&self, app_id: u32) -> Option<&str> {
+        let dash = self.dashboard.as_ref()?;
+        dash.last_3_games
+            .iter()
+            .find(|g| g.app_id == app_id)
+            .map(|g| g.name.as_str())
+            .or_else(|| {
+                dash.quick_launch
+                    .iter()
+                    .flatten()
+                    .find(|item| item.app_id == app_id)
+                    .map(|item| item.name.as_str())
+            })
+            .or_else(|| {
+                dash.owned_games
+                    .iter()
+                    .find(|g| g.app_id == app_id)
+                    .map(|g| g.name.as_str())
+            })
     }
 
     /// Shows a transient non-blocking toast message inside the widget bottom area.
@@ -194,15 +220,6 @@ impl UiState {
     pub fn enter_demo_mode(&mut self) {
         let demo = demo_dashboard_data();
         self.now_utc = demo.fetched_at_utc + 60;
-        self.owned_game_names.clear();
-        for item in demo.quick_launch.iter().flatten() {
-            self.owned_game_names.insert(item.app_id, item.name.clone());
-        }
-        for owned in demo.owned_games.iter() {
-            self.owned_game_names
-                .entry(owned.app_id)
-                .or_insert_with(|| owned.name.clone());
-        }
         self.dashboard = Some(demo);
         self.demo_mode = true;
         self.is_initial_loading = false;
@@ -456,12 +473,12 @@ pub fn render_root_ui(ui: &mut egui::Ui, state: &mut UiState) -> Vec<UiIntent> {
             .as_ref()
             .map(|d| d.owned_games.as_slice())
             .unwrap_or(&[]);
-        state.settings_draft.history = state.dashboard.as_ref().map(|d| d.analytics.clone());
+        let analytics = state.dashboard.as_ref().map(|d| &d.analytics);
         settings::render_settings_viewport(
             ui.ctx(),
             &mut state.settings_draft,
-            &state.owned_game_names,
             owned_games,
+            analytics,
             &state.available_monitors,
             state.system_accent_rgb,
             native_ppp,

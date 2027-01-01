@@ -35,18 +35,18 @@ use assets::{collect_asset_requests, fetch_and_decode_assets};
 const MAX_LEGEND_ENTRIES: usize = 3;
 const MAX_TOP_FRIENDS_DISPLAY: usize = 16;
 const MAX_CONCURRENT_ASSETS: usize = 6;
-const BANNER_TEXTURE_WIDTH: u32 = 336;
-const BANNER_TEXTURE_HEIGHT: u32 = 192;
-const BANNER_CORNER_RADIUS_PX: f32 = 36.0;
-const COVER_TEXTURE_SIZE: u32 = 256;
-const COVER_CORNER_RADIUS_PX: f32 = 54.0;
-const PROFILE_AVATAR_TEXTURE_SIZE: u32 = 184;
-const FRIEND_AVATAR_TEXTURE_SIZE: u32 = 128;
+const BANNER_TEXTURE_WIDTH: u32 = 252;
+const BANNER_TEXTURE_HEIGHT: u32 = 144;
+const BANNER_CORNER_RADIUS_PX: f32 = 27.0;
+const COVER_TEXTURE_SIZE: u32 = 144;
+const COVER_CORNER_RADIUS_PX: f32 = 30.0;
+const PROFILE_AVATAR_TEXTURE_SIZE: u32 = 96;
+const FRIEND_AVATAR_TEXTURE_SIZE: u32 = 64;
 const ACH_ICON_TEXTURE_SIZE: u32 = 64;
 const ACH_ICON_CORNER_RADIUS_PX: f32 = 14.0;
-const SCREENSHOT_THUMB_WIDTH: u32 = 320;
-const SCREENSHOT_THUMB_HEIGHT: u32 = 180;
-const SCREENSHOT_THUMB_RADIUS_PX: f32 = 20.0;
+const SCREENSHOT_THUMB_WIDTH: u32 = 224;
+const SCREENSHOT_THUMB_HEIGHT: u32 = 126;
+const SCREENSHOT_THUMB_RADIUS_PX: f32 = 14.0;
 const MAX_LIVE_EXTRA_MINS: u32 = 720;
 const WISHLIST_TTL: Duration = Duration::from_secs(30 * 60);
 const NEWS_TTL: Duration = Duration::from_secs(30 * 60);
@@ -129,7 +129,6 @@ struct WorkerSyncState {
     live_session: Option<LiveSession>,
     loaded_assets: HashMap<AssetKey, String>,
     baseline_notifications_ready: bool,
-    prev_friend_presence: HashMap<u64, (bool, Option<u32>)>,
     notified_deal_app_ids: HashSet<u32>,
 }
 
@@ -140,37 +139,35 @@ pub(super) struct WorkerSignals {
     wake: Arc<tokio::sync::Notify>,
 }
 
-/// Owns the dedicated multi-thread Tokio runtime and communication channels.
+/// Owns the dedicated single-thread Tokio runtime and communication channels.
 pub struct WorkerHandle {
     config_tx: watch::Sender<AppConfig>,
     pub visible: Arc<std::sync::atomic::AtomicBool>,
+    visible_tx: watch::Sender<bool>,
     wake: Arc<tokio::sync::Notify>,
     cmd_tx: tokio_mpsc::UnboundedSender<UiToWorkerCmd>,
     event_rx: mpsc::Receiver<WorkerToUiEvent>,
-    runtime: Option<tokio::runtime::Runtime>,
+    runtime_handle: Option<tokio::runtime::Handle>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    worker_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WorkerHandle {
-    /// Spawns the background Tokio runtime and dual-cadence live sync loop.
+    /// Spawns the background single-thread Tokio runtime and dual-cadence live sync loop.
     pub fn spawn(
         initial_config: AppConfig,
         db_path: PathBuf,
         api: Arc<dyn SteamApi>,
         repaint_cb: RepaintCallback,
     ) -> Result<Self, std::io::Error> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            // Bound simultaneous Lanczos scratch buffers even when both asset queues are busy.
-            .max_blocking_threads(3)
-            .thread_name("steam-pulse-worker")
-            .enable_all()
-            .build()?;
-
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel();
-
         let (config_tx, config_rx) = watch::channel(initial_config.clone());
         let (friends_tx, friends_rx) = watch::channel(None);
+        let (visible_tx, visible_rx) = watch::channel(true);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<tokio::runtime::Handle, String>>(1);
+
         let signals = WorkerSignals {
             visible: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             gaming: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -178,47 +175,94 @@ impl WorkerHandle {
         };
         let visible = Arc::clone(&signals.visible);
         let wake = Arc::clone(&signals.wake);
-        runtime.spawn(presence::poll(
-            config_rx,
-            friends_tx,
-            api.clone(),
-            signals.clone(),
-            event_tx.clone(),
-            repaint_cb.clone(),
-        ));
-        runtime.spawn(run_worker_loop(
-            initial_config,
-            db_path,
-            api,
-            cmd_rx,
-            friends_rx,
-            signals,
-            (event_tx, repaint_cb),
-        ));
+        let signals_thread = signals.clone();
+
+        let worker_thread = std::thread::Builder::new()
+            .name("steam-pulse-worker".to_owned())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    // Bound simultaneous Lanczos scratch buffers and idle blocking stack memory.
+                    .max_blocking_threads(2)
+                    .thread_keep_alive(Duration::from_secs(5))
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err.to_string()));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(rt.handle().clone()));
+                rt.block_on(async move {
+                    let presence_task = tokio::spawn(presence::poll(
+                        config_rx,
+                        friends_tx,
+                        api.clone(),
+                        signals_thread.clone(),
+                        event_tx.clone(),
+                        repaint_cb.clone(),
+                    ));
+                    let mut worker_task = tokio::spawn(run_worker_loop(
+                        initial_config,
+                        db_path,
+                        api,
+                        cmd_rx,
+                        friends_rx,
+                        visible_rx,
+                        signals_thread,
+                        (event_tx, repaint_cb),
+                    ));
+                    tokio::select! {
+                        _ = &mut worker_task => {}
+                        _ = shutdown_rx => {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), &mut worker_task).await;
+                        }
+                    }
+                    presence_task.abort();
+                });
+                rt.shutdown_timeout(Duration::from_millis(500));
+            })?;
+
+        let runtime_handle = match ready_rx.recv() {
+            Ok(Ok(handle)) => Some(handle),
+            Ok(Err(msg)) => return Err(std::io::Error::other(msg)),
+            Err(_) => {
+                return Err(std::io::Error::other(
+                    "worker runtime thread exited during startup",
+                ));
+            }
+        };
 
         Ok(Self {
             cmd_tx,
             config_tx,
             visible,
+            visible_tx,
             wake,
             event_rx,
-            runtime: Some(runtime),
+            runtime_handle,
+            shutdown_tx: Some(shutdown_tx),
+            worker_thread: Some(worker_thread),
         })
     }
 
-    /// Updates widget visibility and wakes background presence polling when returning to foreground.
+    /// Updates widget visibility and wakes background presence polling and deferred artwork loading.
     pub fn set_visible(&self, visible: bool) {
         let was_visible = self
             .visible
             .swap(visible, std::sync::atomic::Ordering::Relaxed);
-        if visible && !was_visible {
-            self.wake.notify_one();
+        if visible != was_visible {
+            self.visible_tx.send_replace(visible);
+            if visible {
+                self.wake.notify_one();
+            }
         }
     }
 
     /// Returns a handle to the worker's shared Tokio runtime, if still running.
     pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
-        self.runtime.as_ref().map(|rt| rt.handle().clone())
+        self.runtime_handle.clone()
     }
 
     /// Sends a command to the background worker without blocking the UI thread.
@@ -235,16 +279,19 @@ impl WorkerHandle {
     }
 
     pub fn cancel(mut self) {
-        if let Some(rt) = self.runtime.take() {
-            rt.shutdown_background();
-        }
+        self.runtime_handle = None;
+        let _ = self.cmd_tx.send(UiToWorkerCmd::Shutdown);
+        drop(self.shutdown_tx.take());
+        drop(self.worker_thread.take());
     }
 
     /// Signals graceful shutdown and gives the runtime a brief window to flush SQLite WAL.
     pub fn shutdown(&mut self) {
+        self.runtime_handle = None;
         let _ = self.cmd_tx.send(UiToWorkerCmd::Shutdown);
-        if let Some(rt) = self.runtime.take() {
-            rt.shutdown_timeout(Duration::from_secs(2));
+        drop(self.shutdown_tx.take());
+        if let Some(handle) = self.worker_thread.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -295,12 +342,48 @@ fn sync_gaming_flag(signals: &WorkerSignals, sync_state: &WorkerSyncState) {
     }
 }
 
+async fn shrink_db_async(db: Option<&Arc<Mutex<PulseDb>>>) {
+    let Some(shared_db) = db.cloned() else {
+        return;
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(guard) = shared_db.lock() {
+            let _ = guard.shrink_memory();
+        }
+    })
+    .await;
+}
+
+fn prune_cached_achievements(
+    cfg: &AppConfig,
+    dashboard: &DashboardData,
+    cached: &mut HashMap<u32, AchievementProgress>,
+) {
+    if cached.len() <= 64 {
+        return;
+    }
+    let mut keep: HashSet<u32> = dashboard.last_3_games.iter().map(|g| g.app_id).collect();
+    for item in dashboard.quick_launch.iter().flatten() {
+        keep.insert(item.app_id);
+    }
+    for id in cfg.pinned_game_app_ids.iter().flatten() {
+        keep.insert(*id);
+    }
+    if let Some(active) = dashboard.profile.current_game_id {
+        keep.insert(active);
+    }
+    cached.retain(|id, _| keep.contains(id));
+    cached.shrink_to_fit();
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_worker_loop(
     mut cfg: AppConfig,
     db_path: PathBuf,
     api: Arc<dyn SteamApi>,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<UiToWorkerCmd>,
     friends_rx: watch::Receiver<Option<FriendsListState>>,
+    mut visible_rx: watch::Receiver<bool>,
     signals: WorkerSignals,
     events: (mpsc::Sender<WorkerToUiEvent>, RepaintCallback),
 ) {
@@ -309,6 +392,7 @@ async fn run_worker_loop(
     let db = open_shared_db(db_path).await;
     tokio::spawn(assets::avatars(
         friends_rx.clone(),
+        visible_rx.clone(),
         api.clone(),
         db.clone(),
         event_tx.clone(),
@@ -327,20 +411,73 @@ async fn run_worker_loop(
     }
 
     // Perform an immediate local Steam scan so installed badges/downloads/disks appear instantly.
-    scan_and_emit_local_steam(&cfg, &mut sync_state, &event_tx, &repaint_cb).await;
+    let visible_now = signals.visible.load(std::sync::atomic::Ordering::Relaxed);
+    scan_and_emit_local_steam(
+        &cfg,
+        &mut sync_state,
+        &event_tx,
+        &repaint_cb,
+        visible_now,
+    )
+    .await;
     sync_gaming_flag(&signals, &sync_state);
 
     let mut files = tokio::time::interval(Duration::from_secs(8));
     files.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            changed = visible_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let is_visible = *visible_rx.borrow_and_update();
+                if is_visible {
+                    // Decode any artwork/screenshots deferred while hidden (mostly SQLite cache hits).
+                    if let Some(dashboard) = sync_state.last_dashboard.clone() {
+                        let asset_requests = collect_asset_requests(
+                            &dashboard,
+                            cfg.achievement_mode,
+                            &mut sync_state.loaded_assets,
+                        );
+                        emit(
+                            &event_tx,
+                            &repaint_cb,
+                            WorkerToUiEvent::KeepArtwork(
+                                sync_state.loaded_assets.keys().cloned().collect(),
+                            ),
+                        );
+                        if !asset_requests.is_empty() {
+                            fetch_and_decode_assets(
+                                asset_requests,
+                                Arc::clone(&api),
+                                db.clone(),
+                                event_tx.clone(),
+                                Arc::clone(&repaint_cb),
+                                &mut sync_state.loaded_assets,
+                            )
+                            .await;
+                        }
+                    }
+                    if cfg.show_screenshots_strip {
+                        decode_missing_screenshots(
+                            &sync_state.cached_local_steam,
+                            &mut sync_state.loaded_assets,
+                            &event_tx,
+                            &repaint_cb,
+                        )
+                        .await;
+                    }
+                } else {
+                    shrink_db_async(db.as_ref()).await;
+                }
+            }
             _=files.tick()=>{
                 let foreground=signals.visible.load(std::sync::atomic::Ordering::Relaxed);
                 let local=&mut sync_state.cached_local_steam;
                 let interval=if foreground && !local.active_downloads.is_empty(){8}else{300};
                 if sync_state.last_scan.is_none_or(|t| t.elapsed()>=Duration::from_secs(interval))
                     || (foreground && sync_state.local_changes.changed()){
-                    scan_and_emit_local_steam(&cfg,&mut sync_state,&event_tx,&repaint_cb).await;
+                    scan_and_emit_local_steam(&cfg,&mut sync_state,&event_tx,&repaint_cb,foreground).await;
                 }else{
                     let running=detect_running_app_id();
                     if local.running_app_id!=running {
@@ -351,8 +488,9 @@ async fn run_worker_loop(
                 sync_gaming_flag(&signals, &sync_state);
             }
             _ = live_interval.tick() => {
+                let is_visible = signals.visible.load(std::sync::atomic::Ordering::Relaxed);
                 let is_gaming = signals.gaming.load(std::sync::atomic::Ordering::Relaxed);
-                if is_gaming || !signals.visible.load(std::sync::atomic::Ordering::Relaxed) {
+                if is_gaming || !is_visible {
                     let interval=Duration::from_secs(if is_gaming{40}else{120});
                     if last_background.is_some_and(|t| t.elapsed()<interval) {continue;}
                     last_background=Some(Instant::now());
@@ -372,6 +510,7 @@ async fn run_worker_loop(
                         &event_tx,
                         &repaint_cb,
                         false,
+                        is_visible,
                     )
                     .await;
                 } else {
@@ -382,6 +521,7 @@ async fn run_worker_loop(
                         &mut sync_state,
                         &event_tx,
                         &repaint_cb,
+                        is_visible,
                     )
                     .await;
                 }
@@ -460,7 +600,8 @@ async fn run_worker_loop(
                         }
 
                         if local_changed {
-                            scan_and_emit_local_steam(&cfg, &mut sync_state, &event_tx, &repaint_cb)
+                            let is_visible = signals.visible.load(std::sync::atomic::Ordering::Relaxed);
+                            scan_and_emit_local_steam(&cfg, &mut sync_state, &event_tx, &repaint_cb, is_visible)
                                 .await;
                             sync_gaming_flag(&signals, &sync_state);
                         }
@@ -471,6 +612,7 @@ async fn run_worker_loop(
                                 || games_selection_changed
                                 || enrichment_changed)
                         {
+                            let is_visible = signals.visible.load(std::sync::atomic::Ordering::Relaxed);
                             run_full_sync_and_assets(
                                 &cfg,
                                 &api,
@@ -479,6 +621,7 @@ async fn run_worker_loop(
                                 &event_tx,
                                 &repaint_cb,
                                 false,
+                                is_visible,
                             )
                             .await;
                             sync_gaming_flag(&signals, &sync_state);
@@ -491,7 +634,8 @@ async fn run_worker_loop(
                         sync_state.cached_wishlist_deals.0 = None;
                         sync_state.cached_game_news.0 = None;
                         sync_state.cached_achievement_showcase.0 = None;
-                        scan_and_emit_local_steam(&cfg, &mut sync_state, &event_tx, &repaint_cb)
+                        let is_visible = signals.visible.load(std::sync::atomic::Ordering::Relaxed);
+                        scan_and_emit_local_steam(&cfg, &mut sync_state, &event_tx, &repaint_cb, is_visible)
                             .await;
                         if cfg.is_configured() {
                             run_full_sync_and_assets(
@@ -502,6 +646,7 @@ async fn run_worker_loop(
                                 &event_tx,
                                 &repaint_cb,
                                 false,
+                                is_visible,
                             )
                             .await;
                         }
@@ -529,6 +674,7 @@ async fn run_worker_loop(
     debug!("RustGameLauncher worker loop exited cleanly");
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_full_sync_and_assets(
     cfg: &AppConfig,
     api: &Arc<dyn SteamApi>,
@@ -537,6 +683,7 @@ async fn run_full_sync_and_assets(
     event_tx: &mpsc::Sender<WorkerToUiEvent>,
     repaint_cb: &RepaintCallback,
     silent: bool,
+    visible: bool,
 ) {
     emit(
         event_tx,
@@ -571,6 +718,7 @@ async fn run_full_sync_and_assets(
                     g.achievements = prev.clone();
                 }
             }
+            prune_cached_achievements(cfg, &dashboard, &mut sync_state.cached_achievements);
             sync_state.last_full_sync = Some(Instant::now());
             if let Some(db) = db.cloned()
                 && let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || {
@@ -618,16 +766,23 @@ async fn run_full_sync_and_assets(
             // Emit Windows Toast notifications (strictly after initial baseline sync; NO break reminder).
             emit_desktop_notifications(cfg, &dashboard, sync_state, event_tx, repaint_cb);
 
-            let asset_requests = collect_asset_requests(
-                &dashboard,
-                cfg.achievement_mode,
-                &mut sync_state.loaded_assets,
-            );
-            emit(
-                event_tx,
-                repaint_cb,
-                WorkerToUiEvent::KeepArtwork(sync_state.loaded_assets.keys().cloned().collect()),
-            );
+            let asset_requests = if visible {
+                let reqs = collect_asset_requests(
+                    &dashboard,
+                    cfg.achievement_mode,
+                    &mut sync_state.loaded_assets,
+                );
+                emit(
+                    event_tx,
+                    repaint_cb,
+                    WorkerToUiEvent::KeepArtwork(
+                        sync_state.loaded_assets.keys().cloned().collect(),
+                    ),
+                );
+                reqs
+            } else {
+                Vec::new()
+            };
             sync_state.last_dashboard = Some(dashboard.clone());
             emit(
                 event_tx,
@@ -635,7 +790,7 @@ async fn run_full_sync_and_assets(
                 WorkerToUiEvent::DashboardUpdated(Box::new(dashboard)),
             );
 
-            if !asset_requests.is_empty() {
+            if visible && !asset_requests.is_empty() {
                 fetch_and_decode_assets(
                     asset_requests,
                     Arc::clone(api),
@@ -645,6 +800,8 @@ async fn run_full_sync_and_assets(
                     &mut sync_state.loaded_assets,
                 )
                 .await;
+            } else {
+                shrink_db_async(db).await;
             }
         }
         Err(err) => {
@@ -661,6 +818,7 @@ async fn run_live_sync_and_assets(
     sync_state: &mut WorkerSyncState,
     event_tx: &mpsc::Sender<WorkerToUiEvent>,
     repaint_cb: &RepaintCallback,
+    visible: bool,
 ) {
     let api_key = cfg.steam_api_key.trim();
     let Ok(steam_id64) = validate_steam_id64(&cfg.steam_id64) else {
@@ -945,16 +1103,21 @@ async fn run_live_sync_and_assets(
         .await;
     }
 
-    let asset_requests = collect_asset_requests(
-        &dashboard,
-        cfg.achievement_mode,
-        &mut sync_state.loaded_assets,
-    );
-    emit(
-        event_tx,
-        repaint_cb,
-        WorkerToUiEvent::KeepArtwork(sync_state.loaded_assets.keys().cloned().collect()),
-    );
+    let asset_requests = if visible {
+        let reqs = collect_asset_requests(
+            &dashboard,
+            cfg.achievement_mode,
+            &mut sync_state.loaded_assets,
+        );
+        emit(
+            event_tx,
+            repaint_cb,
+            WorkerToUiEvent::KeepArtwork(sync_state.loaded_assets.keys().cloned().collect()),
+        );
+        reqs
+    } else {
+        Vec::new()
+    };
     sync_state.last_dashboard = Some(dashboard.clone());
     emit(
         event_tx,
@@ -962,7 +1125,7 @@ async fn run_live_sync_and_assets(
         WorkerToUiEvent::DashboardUpdated(Box::new(dashboard)),
     );
 
-    if !asset_requests.is_empty() {
+    if visible && !asset_requests.is_empty() {
         fetch_and_decode_assets(
             asset_requests,
             Arc::clone(api),
@@ -1223,6 +1386,7 @@ async fn perform_sync_once_internal(
 fn normalize_friends_state(mut friends: FriendsListState) -> FriendsListState {
     if let FriendsListState::Loaded { top_friends, .. } = &mut friends {
         top_friends.truncate(MAX_TOP_FRIENDS_DISPLAY);
+        top_friends.shrink_to_fit();
     }
     friends
 }
@@ -1712,6 +1876,60 @@ fn merge_top_game(top_games: &mut Vec<(String, u32)>, name: &str, add_mins: u32)
         top_games.push((name.to_owned(), add_mins));
     }
     top_games.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_games.truncate(3);
+    top_games.shrink_to_fit();
+}
+
+async fn decode_missing_screenshots(
+    local: &LocalSteamState,
+    loaded_assets: &mut HashMap<AssetKey, String>,
+    event_tx: &mpsc::Sender<WorkerToUiEvent>,
+    repaint_cb: &RepaintCallback,
+) {
+    let screenshots_to_decode = local.recent_screenshots.iter().take(4).collect::<Vec<_>>();
+    loaded_assets.retain(|key, _| {
+        !matches!(
+            key,
+            AssetKey::Screenshot(path)
+                if !screenshots_to_decode.iter().any(|shot| &shot.path == path)
+        )
+    });
+    for shot in screenshots_to_decode {
+        let key = AssetKey::Screenshot(shot.path.clone());
+        let sig = format!("{}:{}", shot.modified_utc, shot.path.display());
+        if loaded_assets.get(&key).map(String::as_str) == Some(sig.as_str()) {
+            continue;
+        }
+
+        let path_clone = shot.path.clone();
+        let tx = event_tx.clone();
+        let cb = Arc::clone(repaint_cb);
+
+        let Ok(Some((w, h, rgba))) = tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(&path_clone).ok()?;
+            decode_rounded_banner(
+                &bytes,
+                SCREENSHOT_THUMB_WIDTH,
+                SCREENSHOT_THUMB_HEIGHT,
+                SCREENSHOT_THUMB_RADIUS_PX,
+            )
+        })
+        .await
+        else {
+            continue;
+        };
+        loaded_assets.insert(key.clone(), sig);
+        emit(
+            &tx,
+            &cb,
+            WorkerToUiEvent::AssetLoaded {
+                key,
+                width: w,
+                height: h,
+                rgba,
+            },
+        );
+    }
 }
 
 async fn scan_and_emit_local_steam(
@@ -1719,6 +1937,7 @@ async fn scan_and_emit_local_steam(
     sync_state: &mut WorkerSyncState,
     event_tx: &mpsc::Sender<WorkerToUiEvent>,
     repaint_cb: &RepaintCallback,
+    visible: bool,
 ) {
     sync_state.last_scan = Some(Instant::now());
     let shots = cfg.show_screenshots_strip;
@@ -1740,17 +1959,6 @@ async fn scan_and_emit_local_steam(
         .local_changes
         .watch(&local, sid.filter(|_| shots));
 
-    let screenshots_to_decode = if cfg.show_screenshots_strip {
-        local
-            .recent_screenshots
-            .iter()
-            .take(4)
-            .cloned()
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-
     if sync_state.cached_local_steam != local {
         sync_state.cached_local_steam = local.clone();
         emit(
@@ -1760,42 +1968,20 @@ async fn scan_and_emit_local_steam(
         );
     }
 
-    sync_state.loaded_assets.retain(|key,_|!matches!(key,AssetKey::Screenshot(path) if !screenshots_to_decode.iter().any(|shot|&shot.path==path)));
-    for shot in screenshots_to_decode {
-        let key = AssetKey::Screenshot(shot.path.clone());
-        let sig = format!("{}:{}", shot.modified_utc, shot.path.display());
-        if sync_state.loaded_assets.get(&key).map(String::as_str) == Some(sig.as_str()) {
-            continue;
-        }
-
-        let path_clone = shot.path.clone();
-        let tx = event_tx.clone();
-        let cb = Arc::clone(repaint_cb);
-
-        let Ok(Some((w, h, rgba))) = tokio::task::spawn_blocking(move || {
-            let bytes = std::fs::read(&path_clone).ok()?;
-            decode_rounded_banner(
-                &bytes,
-                SCREENSHOT_THUMB_WIDTH,
-                SCREENSHOT_THUMB_HEIGHT,
-                SCREENSHOT_THUMB_RADIUS_PX,
-            )
-        })
-        .await
-        else {
-            continue;
-        };
-        sync_state.loaded_assets.insert(key.clone(), sig);
-        emit(
-            &tx,
-            &cb,
-            WorkerToUiEvent::AssetLoaded {
-                key,
-                width: w,
-                height: h,
-                rgba,
-            },
-        );
+    if !shots {
+        sync_state
+            .loaded_assets
+            .retain(|key, _| !matches!(key, AssetKey::Screenshot(_)));
+        return;
+    }
+    if visible {
+        decode_missing_screenshots(
+            &sync_state.cached_local_steam,
+            &mut sync_state.loaded_assets,
+            event_tx,
+            repaint_cb,
+        )
+        .await;
     }
 }
 
@@ -1855,6 +2041,12 @@ async fn refresh_enrichments_if_due(
                 .fetch_wishlist_deals(steam_id64, cfg.store_region.cc(), MAX_WISHLIST_DEALS)
                 .await
         {
+            sync_state
+                .notified_deal_app_ids
+                .retain(|id| deals.iter().any(|d| d.app_id == *id));
+            sync_state
+                .notified_deal_app_ids
+                .shrink_to_fit();
             sync_state.cached_wishlist_deals = (Some(Instant::now()), deals);
         }
     }

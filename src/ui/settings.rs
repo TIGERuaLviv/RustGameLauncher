@@ -1,8 +1,6 @@
 //! Separate Apple-style tabbed Settings OS window with Account, Games & Steam Library
 //! Picker, Metrics & Blocks toggles, and Window & Style controls (with live side-by-side preview).
 
-use std::collections::HashMap;
-
 use egui::{
     Color32, CornerRadius, Frame, Key, Margin, RichText, Role, ScrollArea, Sense, Stroke, Vec2,
     WidgetInfo,
@@ -74,7 +72,6 @@ pub struct SettingsDraft {
     pub refresh_interval_input: String,
     pub live_refresh_input: String,
     pub diagnostics: String,
-    pub history: Option<crate::models::PlaytimeAnalytics>,
     pub show_api_key: bool,
     pub test_state: ConnectionTestState,
 }
@@ -116,9 +113,24 @@ impl SettingsDraft {
             epic: Default::default(),
             pinned_game_inputs: pinned_inputs,
             diagnostics: String::new(),
-            history: None,
             show_api_key: false,
             test_state: ConnectionTestState::Idle,
+        }
+    }
+
+    /// Releases transient Settings UI buffers when the Settings window closes.
+    pub fn clear_transient_state(&mut self) {
+        self.diagnostics.clear();
+        self.diagnostics.shrink_to_fit();
+        self.test_state = ConnectionTestState::Idle;
+        self.show_api_key = false;
+        for s in &mut self.quick_launch_inputs {
+            s.clear();
+            s.shrink_to_fit();
+        }
+        for s in &mut self.pinned_game_inputs {
+            s.clear();
+            s.shrink_to_fit();
         }
     }
 
@@ -173,8 +185,8 @@ fn parse_slot_inputs(inputs: &[String]) -> Vec<Option<u32>> {
 pub fn render_settings_viewport(
     ctx: &egui::Context,
     draft: &mut SettingsDraft,
-    owned_game_names: &HashMap<u32, String>,
     owned_games: &[OwnedGameSummary],
+    analytics: Option<&crate::models::PlaytimeAnalytics>,
     available_monitors: &[MonitorInfo],
     system_accent_rgb: Option<[u8; 3]>,
     native_pixels_per_point: f32,
@@ -220,8 +232,8 @@ pub fn render_settings_viewport(
                     render_settings_body(
                         ui,
                         draft,
-                        owned_game_names,
                         owned_games,
+                        analytics,
                         available_monitors,
                         system_accent_rgb,
                         native_pixels_per_point,
@@ -244,8 +256,8 @@ pub fn render_settings_viewport(
                     render_settings_body(
                         ui,
                         draft,
-                        owned_game_names,
                         owned_games,
+                        analytics,
                         available_monitors,
                         system_accent_rgb,
                         native_pixels_per_point,
@@ -266,8 +278,8 @@ pub fn render_settings_viewport(
 fn render_settings_body(
     ui: &mut egui::Ui,
     draft: &mut SettingsDraft,
-    owned_game_names: &HashMap<u32, String>,
     owned_games: &[OwnedGameSummary],
+    analytics: Option<&crate::models::PlaytimeAnalytics>,
     available_monitors: &[MonitorInfo],
     system_accent_rgb: Option<[u8; 3]>,
     native_pixels_per_point: f32,
@@ -328,8 +340,8 @@ fn render_settings_body(
         .auto_shrink([false, false])
         .show(ui, |ui| match draft.active_tab {
             SettingsTab::Account => render_account_tab(ui, draft, text, intents),
-            SettingsTab::Games => render_games_tab(ui, draft, owned_game_names, owned_games, text),
-            SettingsTab::Metrics => render_metrics_tab(ui, draft, text),
+            SettingsTab::Games => render_games_tab(ui, draft, owned_games, text),
+            SettingsTab::Metrics => render_metrics_tab(ui, draft, analytics, text),
             SettingsTab::Window => {
                 render_window_tab(
                     ui,
@@ -654,7 +666,14 @@ fn render_account_tab(
             "Diagnostics"
         },
     );
-    ui.small(&draft.diagnostics);
+    ui.add(
+        egui::Label::new(
+            RichText::new(&draft.diagnostics)
+                .small()
+                .color(Palette::TEXT_SECONDARY),
+        )
+        .wrap(),
+    );
     ui.checkbox(
         &mut draft.config.auto_update,
         if uk {
@@ -674,7 +693,6 @@ fn render_account_tab(
 fn render_games_tab(
     ui: &mut egui::Ui,
     draft: &mut SettingsDraft,
-    owned_game_names: &HashMap<u32, String>,
     owned_games: &[OwnedGameSummary],
     text: &'static UiText,
 ) {
@@ -751,7 +769,6 @@ fn render_games_tab(
                 "pinned_game_picker",
                 idx,
                 slot_input,
-                owned_game_names,
                 owned_games,
                 lang,
                 text,
@@ -875,7 +892,6 @@ fn render_games_tab(
             "ql_game_picker",
             idx,
             slot_input,
-            owned_game_names,
             owned_games,
             lang,
             text,
@@ -913,7 +929,6 @@ fn render_library_slot_picker(
     salt_prefix: &str,
     idx: usize,
     slot_input: &mut String,
-    owned_game_names: &HashMap<u32, String>,
     owned_games: &[OwnedGameSummary],
     lang: Language,
     text: &'static UiText,
@@ -944,7 +959,6 @@ fn render_library_slot_picker(
                 .iter()
                 .find(|g| g.app_id == id)
                 .map(|g| short_label(&g.name, 22))
-                .or_else(|| owned_game_names.get(&id).map(|n| short_label(n, 22)))
                 .unwrap_or_else(|| text.pick_from_library.to_owned()),
             None => text.slot_auto_label.to_owned(),
         }
@@ -1017,51 +1031,54 @@ fn render_library_slot_picker(
                         }
                     }
                 }
-                if owned_games.is_empty() && owned_game_names.is_empty() && query.is_empty() {
+                if owned_games.is_empty() && query.is_empty() {
                     ui.label(
                         RichText::new(text.pick_from_library)
                             .size(9.5)
                             .color(Palette::TEXT_MUTED),
                     );
                 } else {
-                    for game in owned_games.iter().filter(|g| {
-                        search_query_lower.is_empty()
-                            || g.name.to_lowercase().contains(search_query_lower)
-                            || "steam".contains(search_query_lower)
-                    }) {
-                        found = true;
-                        let hrs = game.playtime_forever_mins / 60;
-                        let item_label =
-                            format!("Steam · {} ({hrs}{hrs_unit})", short_label(&game.name, 36));
-                        if ui
-                            .selectable_label(
-                                !active && current_id == Some(game.app_id),
-                                item_label,
-                            )
-                            .clicked()
-                        {
-                            *slot_input = game.app_id.to_string();
-                            ui.close();
-                            changed = true;
-                        }
-                    }
-                }
-                if owned_games.is_empty() {
-                    for (&id, name) in owned_game_names
+                    let filtered_steam: Vec<usize> = owned_games
                         .iter()
-                        .filter(|(_, n)| query.is_empty() || n.to_lowercase().contains(&query))
-                    {
+                        .enumerate()
+                        .filter(|(_, g)| {
+                            search_query_lower.is_empty()
+                                || g.name.to_lowercase().contains(search_query_lower)
+                                || "steam".contains(search_query_lower)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    if !filtered_steam.is_empty() {
                         found = true;
-                        if ui
-                            .selectable_label(
-                                !active && current_id == Some(id),
-                                format!("Steam · {}", short_label(name, 38)),
-                            )
-                            .clicked()
-                        {
+                        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+                        let mut picked_id = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt((salt_prefix, idx, "steam_rows"))
+                            .max_height(220.0)
+                            .auto_shrink([false, true])
+                            .show_rows(ui, row_h, filtered_steam.len(), |ui, range| {
+                                for &gi in &filtered_steam[range] {
+                                    let game = &owned_games[gi];
+                                    let hrs = game.playtime_forever_mins / 60;
+                                    let item_label = format!(
+                                        "Steam · {} ({hrs}{hrs_unit})",
+                                        short_label(&game.name, 36)
+                                    );
+                                    if ui
+                                        .selectable_label(
+                                            !active && current_id == Some(game.app_id),
+                                            item_label,
+                                        )
+                                        .clicked()
+                                    {
+                                        picked_id = Some(game.app_id);
+                                    }
+                                }
+                            });
+                        if let Some(id) = picked_id {
                             *slot_input = id.to_string();
-                            changed = true;
                             ui.close();
+                            changed = true;
                         }
                     }
                 }
@@ -1094,7 +1111,12 @@ fn render_library_slot_picker(
     changed
 }
 
-fn render_metrics_tab(ui: &mut egui::Ui, draft: &mut SettingsDraft, text: &'static UiText) {
+fn render_metrics_tab(
+    ui: &mut egui::Ui,
+    draft: &mut SettingsDraft,
+    analytics: Option<&crate::models::PlaytimeAnalytics>,
+    text: &'static UiText,
+) {
     let uk = draft.config.language == Language::Ukrainian;
     if ui
         .button(if uk {
@@ -1267,7 +1289,7 @@ fn render_metrics_tab(ui: &mut egui::Ui, draft: &mut SettingsDraft, text: &'stat
         let moved = draft.config.section_order.remove(a);
         draft.config.section_order.insert(b, moved);
     }
-    if let Some(history) = &draft.history {
+    if let Some(history) = analytics {
         ui.collapsing(
             if uk {
                 "Час гри за місяць і рік"

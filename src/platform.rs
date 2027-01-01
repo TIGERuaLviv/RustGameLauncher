@@ -338,6 +338,7 @@ mod win {
     static FOREGROUND_HOOK: AtomicIsize = AtomicIsize::new(0);
     static MINIMIZE_DESKTOP_HOOK: AtomicIsize = AtomicIsize::new(0);
     static ZORDER_SETTLE_TICKS: AtomicU8 = AtomicU8::new(0);
+    static REPAINT_CTX: std::sync::Mutex<Option<egui::Context>> = std::sync::Mutex::new(None);
 
     /// RAII guard preventing recursive `WM_WINDOWPOSCHANGING` rewrites during our own reorder.
     struct ReorderGuard;
@@ -431,6 +432,9 @@ mod win {
         ) -> Result<(), String> {
             let is_desktop = mode == WindowPinMode::PinToDesktop;
             PIN_TO_DESKTOP_ACTIVE.store(is_desktop, Ordering::SeqCst);
+            if let Ok(mut slot) = REPAINT_CTX.lock() {
+                *slot = Some(ctx.clone());
+            }
             let hwnd_opt = extract_hwnd(window).ok();
             if let Some(hwnd) = hwnd_opt {
                 self.ensure_subclass(hwnd);
@@ -1003,8 +1007,8 @@ mod win {
         // SAFETY: gdi32.dll and dwmapi.dll are standard system DLLs loaded in GUI processes;
         // function signatures match the Win32 ABI exactly, and the created HRGN is always freed.
         unsafe {
-            let gdi = LoadLibraryA(c"gdi32.dll".as_ptr().cast::<u8>());
-            let dwm = LoadLibraryA(c"dwmapi.dll".as_ptr().cast::<u8>());
+            let gdi = cached_system_module(c"gdi32.dll");
+            let dwm = cached_system_module(c"dwmapi.dll");
             if gdi.is_null() || dwm.is_null() {
                 return;
             }
@@ -1076,14 +1080,42 @@ mod win {
         cbData: usize,
     }
 
+    fn cached_system_module(name: &'static std::ffi::CStr) -> *mut c_void {
+        use std::sync::OnceLock;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+        static GDI32: OnceLock<usize> = OnceLock::new();
+        static DWMAPI: OnceLock<usize> = OnceLock::new();
+        static USER32: OnceLock<usize> = OnceLock::new();
+        let slot = match name.to_bytes() {
+            b"gdi32.dll" => &GDI32,
+            b"dwmapi.dll" => &DWMAPI,
+            b"user32.dll" => &USER32,
+            _ => {
+                // SAFETY: caller passes a static NUL-terminated system DLL name.
+                return unsafe { LoadLibraryA(name.as_ptr().cast::<u8>()) };
+            }
+        };
+        *slot.get_or_init(|| {
+            // SAFETY: system DLL handle lookup without leaking refcounts on repeated toggles.
+            unsafe {
+                let existing = GetModuleHandleA(name.as_ptr().cast::<u8>());
+                if !existing.is_null() {
+                    existing as usize
+                } else {
+                    LoadLibraryA(name.as_ptr().cast::<u8>()) as usize
+                }
+            }
+        }) as *mut c_void
+    }
+
     fn set_accent_policy(hwnd: HWND, state: AccentState, tint_rgba: (u8, u8, u8, u8)) -> bool {
         type SetWindowCompositionAttributeFn =
             unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
 
-        // SAFETY: Loads user32.dll (already loaded in every GUI process) and resolves the
-        // standard SetWindowCompositionAttribute entry point.
+        // SAFETY: user32.dll is already loaded in every GUI process; resolves
+        // SetWindowCompositionAttribute without incrementing the module refcount repeatedly.
         let func: Option<SetWindowCompositionAttributeFn> = unsafe {
-            let module = LoadLibraryA(c"user32.dll".as_ptr().cast::<u8>());
+            let module = cached_system_module(c"user32.dll");
             if module.is_null() {
                 None
             } else {
@@ -1354,6 +1386,11 @@ mod win {
             }
             WM_HOTKEY if wparam as i32 == QUICK_PEEK_HOTKEY_ID => {
                 QUICK_PEEK_TRIGGERED.store(true, Ordering::SeqCst);
+                if let Ok(guard) = REPAINT_CTX.lock()
+                    && let Some(ctx) = guard.as_ref()
+                {
+                    ctx.request_repaint();
+                }
                 // SAFETY: hwnd is live while handling WM_HOTKEY; invalidate to wake eframe loop.
                 unsafe {
                     InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -1425,6 +1462,9 @@ mod win {
             WM_NCDESTROY => {
                 WIDGET_HWND.store(0, Ordering::SeqCst);
                 ZORDER_SETTLE_TICKS.store(0, Ordering::Relaxed);
+                if let Ok(mut slot) = REPAINT_CTX.lock() {
+                    *slot = None;
+                }
                 // SAFETY: Clean up timer, hotkey, notify icon, hooks, and subclass before destruction.
                 unsafe {
                     let _ = KillTimer(hwnd, DESKTOP_ZORDER_TIMER_ID);

@@ -29,6 +29,23 @@ pub(super) fn poll_delay(
     Some(Duration::from_secs(if gaming { 30 } else { 20 }))
 }
 
+#[derive(Default)]
+struct PresenceNotifyState {
+    baseline_ready: bool,
+    prev: HashMap<u64, (bool, Option<u32>)>,
+    next: HashMap<u64, (bool, Option<u32>)>,
+}
+
+impl PresenceNotifyState {
+    fn reset(&mut self) {
+        self.baseline_ready = false;
+        self.prev.clear();
+        self.prev.shrink_to_fit();
+        self.next.clear();
+        self.next.shrink_to_fit();
+    }
+}
+
 pub(super) async fn poll(
     mut configs: watch::Receiver<AppConfig>,
     latest: watch::Sender<Option<FriendsListState>>,
@@ -37,13 +54,16 @@ pub(super) async fn poll(
     tx: mpsc::Sender<WorkerToUiEvent>,
     cb: RepaintCallback,
 ) {
-    let mut state = WorkerSyncState::default();
+    let mut state = PresenceNotifyState::default();
     let mut active_creds: Option<(String, String)> = None;
+    let mut cfg = configs.borrow_and_update().clone();
     let mut backoff = 3;
     loop {
-        let cfg = configs.borrow_and_update().clone();
+        if configs.has_changed().unwrap_or(false) {
+            cfg = configs.borrow_and_update().clone();
+        }
         if !cfg.is_configured() {
-            state = WorkerSyncState::default();
+            state.reset();
             active_creds = None;
             latest.send_replace(None);
             backoff = 3;
@@ -55,7 +75,7 @@ pub(super) async fn poll(
         }
         let creds = (cfg.steam_id64.clone(), cfg.steam_api_key.clone());
         if active_creds.as_ref() != Some(&creds) {
-            state = WorkerSyncState::default();
+            state.reset();
             latest.send_replace(None);
             active_creds = Some(creds);
             backoff = 3;
@@ -133,20 +153,20 @@ pub(super) async fn poll(
 fn notify(
     cfg: &AppConfig,
     friends: &FriendsListState,
-    sync_state: &mut WorkerSyncState,
+    sync_state: &mut PresenceNotifyState,
     event_tx: &mpsc::Sender<WorkerToUiEvent>,
     repaint_cb: &RepaintCallback,
 ) {
     let text = UiText::for_lang(cfg.language);
-    let mut current_friends: HashMap<u64, (bool, Option<u32>)> = HashMap::new();
+    sync_state.next.clear();
 
     if let FriendsListState::Loaded { top_friends, .. } = friends {
         for f in top_friends {
             let online = f.is_online();
             let game_id = f.current_game_id;
-            current_friends.insert(f.steam_id64, (online, game_id));
+            sync_state.next.insert(f.steam_id64, (online, game_id));
 
-            if !sync_state.baseline_notifications_ready || !cfg.notify_enabled {
+            if !sync_state.baseline_ready || !cfg.notify_enabled {
                 continue;
             }
             if cfg.notify_favorites_only && !cfg.favorite_friend_ids.contains(&f.steam_id64) {
@@ -154,7 +174,7 @@ fn notify(
             }
 
             let prev = sync_state
-                .prev_friend_presence
+                .prev
                 .get(&f.steam_id64)
                 .copied()
                 .unwrap_or((false, None));
@@ -189,8 +209,8 @@ fn notify(
         }
     }
 
-    sync_state.prev_friend_presence = current_friends;
-    sync_state.baseline_notifications_ready = matches!(friends, FriendsListState::Loaded { .. });
+    std::mem::swap(&mut sync_state.prev, &mut sync_state.next);
+    sync_state.baseline_ready = matches!(friends, FriendsListState::Loaded { .. });
 }
 
 #[cfg(test)]
