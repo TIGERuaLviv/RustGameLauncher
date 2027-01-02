@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::num::NonZeroIsize;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -70,6 +70,7 @@ const CHILD_CLASS_NAME: &str = "SteamPulseSw2dSecondary";
 
 static ROOT_HWND_ATOMIC: AtomicIsize = AtomicIsize::new(0);
 static NEXT_REPAINT_DELAY_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+static IN_FRAME: AtomicBool = AtomicBool::new(false);
 
 /// Startup configuration passed from `main.rs` to the opt-in Win32 `sw2d` host.
 pub struct Sw2dLaunchConfig {
@@ -276,6 +277,7 @@ struct WindowState {
     viewport_events: Vec<ViewportEvent>,
     focused: bool,
     visible: bool,
+    needs_present: bool,
     title: String,
 }
 
@@ -371,9 +373,16 @@ impl WindowState {
         store: &SwTextureStore,
         primitives: &[egui::ClippedPrimitive],
     ) {
+        if !self.visible {
+            self.needs_present = true;
+            return;
+        }
         let (fb_w, fb_h) = self.client_size_px();
         match self.dib.ensure_size(fb_w, fb_h) {
-            Ok(true) => self.raster.reset(),
+            Ok(true) => {
+                self.raster.reset();
+                self.needs_present = true;
+            }
             Ok(false) => {}
             Err(err) => {
                 warn!("sw2d DIB resize failed: {err}");
@@ -384,12 +393,13 @@ impl WindowState {
         let stats = self
             .raster
             .paint_dirty(store, self.dib.as_bytes_mut(), fb_w, fb_h, eff, primitives);
-        if self.visible && (stats.dirty_rects > 0 || self.is_layered) {
+        if stats.dirty_rects > 0 || self.needs_present {
             if self.is_layered {
                 self.dib.present_layered(self.hwnd);
             } else {
                 self.dib.present_bitblt(self.hwnd);
             }
+            self.needs_present = false;
         }
     }
 }
@@ -397,6 +407,7 @@ impl WindowState {
 struct HostState {
     started_at: Instant,
     store: SwTextureStore,
+    pending_frees: Vec<egui::TextureId>,
     root: WindowState,
     secondaries: HashMap<ViewportId, WindowState>,
     hwnd_to_id: HashMap<isize, ViewportId>,
@@ -458,6 +469,23 @@ thread_local! {
 
 fn wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn ensure_per_monitor_dpi_aware() {
+    type SetProcessDpiAwarenessContextFn = unsafe extern "system" fn(*mut c_void) -> i32;
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    // SAFETY: user32.dll is loaded in every GUI process; call is a safe best-effort no-op
+    // when the MSVC manifest already enabled PerMonitorV2.
+    unsafe {
+        let user32 = GetModuleHandleA(c"user32.dll".as_ptr().cast::<u8>());
+        if !user32.is_null()
+            && let Some(proc) =
+                GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast::<u8>())
+        {
+            let func: SetProcessDpiAwarenessContextFn = std::mem::transmute(proc);
+            let _ = func(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 as *mut c_void);
+        }
+    }
 }
 
 fn window_dpi(hwnd: HWND) -> u32 {
@@ -635,7 +663,9 @@ fn apply_viewport_commands(
                     }
                     if visible {
                         win.raster.reset();
+                        win.needs_present = true;
                         host.repaint_due = true;
+                        host.next_repaint_delay = Duration::ZERO;
                     }
                 }
             }
@@ -661,7 +691,9 @@ fn apply_viewport_commands(
                         );
                     }
                     win.raster.reset();
+                    win.needs_present = true;
                     host.repaint_due = true;
+                    host.next_repaint_delay = Duration::ZERO;
                 }
             }
             ViewportCommand::OuterPosition(pos) => {
@@ -819,7 +851,16 @@ fn create_secondary_window(
             ppp,
         )
     };
-    let dib = DibSurface::new(fb_w, fb_h)?;
+    let dib = match DibSurface::new(fb_w, fb_h) {
+        Ok(d) => d,
+        Err(err) => {
+            // SAFETY: `hwnd` was created above and must be destroyed on error to avoid leaking.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(err);
+        }
+    };
     Ok(WindowState {
         id,
         hwnd,
@@ -835,6 +876,7 @@ fn create_secondary_window(
         viewport_events: Vec::new(),
         focused: true,
         visible: true,
+        needs_present: true,
         title,
     })
 }
@@ -847,13 +889,8 @@ unsafe extern "system" fn sw2d_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_APP_REPAINT => {
-            HOST.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(host) = guard.as_mut()
-                {
-                    host.repaint_due = true;
-                }
-            });
+            // Only wakes `GetMessageW`; `NEXT_REPAINT_DELAY_MS` in the main loop decides
+            // whether to repaint immediately or arm `SetTimer`.
             return 0;
         }
         WM_TIMER if wparam == SW2D_REPAINT_TIMER_ID => {
@@ -973,6 +1010,7 @@ unsafe extern "system" fn sw2d_wnd_proc(
                 {
                     win.native_ppp = new_ppp;
                     win.raster.reset();
+                    win.needs_present = true;
                     host.repaint_due = true;
                 }
             });
@@ -995,6 +1033,9 @@ unsafe extern "system" fn sw2d_wnd_proc(
                     && let Some(win) = host.window_mut_by_hwnd(hwnd)
                 {
                     win.focused = focused;
+                    if focused {
+                        win.events.push(Event::ModifiersChanged(current_modifiers()));
+                    }
                     win.events.push(Event::WindowFocused(focused));
                     host.repaint_due = true;
                 }
@@ -1108,6 +1149,7 @@ unsafe extern "system" fn sw2d_wnd_proc(
                     && let Some(host) = guard.as_mut()
                     && let Some(win) = host.window_mut_by_hwnd(hwnd)
                 {
+                    win.events.push(Event::ModifiersChanged(mods));
                     if pressed && mods.ctrl && !mods.alt {
                         match vk {
                             0x43 => win.events.push(Event::Copy),
@@ -1210,7 +1252,7 @@ fn create_root_window(launch: &Sw2dLaunchConfig) -> Result<WindowState, String> 
             WS_EX_TOOLWINDOW
         };
     let style = WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
-    let (x, y) = launch.initial_pos.map_or((80, 80), |[px, py]| (px, py));
+    let (approx_x, approx_y) = launch.initial_pos.map_or((80, 80), |[px, py]| (px, py));
     // SAFETY: creates the frameless layered Win32 root window.
     let (hwnd, fb_w, fb_h, ppp) = unsafe {
         let hinst = GetModuleHandleW(null());
@@ -1219,8 +1261,8 @@ fn create_root_window(launch: &Sw2dLaunchConfig) -> Result<WindowState, String> 
             cls.as_ptr(),
             ttl.as_ptr(),
             style,
-            x,
-            y,
+            approx_x,
+            approx_y,
             launch.initial_inner_size[0].round().max(1.0) as i32,
             launch.initial_inner_size[1].round().max(1.0) as i32,
             null_mut(),
@@ -1232,13 +1274,19 @@ fn create_root_window(launch: &Sw2dLaunchConfig) -> Result<WindowState, String> 
             return Err("CreateWindowExW failed for sw2d root window".to_owned());
         }
         let ppp = window_dpi(hwnd) as f32 / 96.0;
+        let (phys_x, phys_y) = launch.initial_pos.map_or((80, 80), |[px, py]| {
+            (
+                (px as f32 * ppp).round() as i32,
+                (py as f32 * ppp).round() as i32,
+            )
+        });
         let fb_w = (launch.initial_inner_size[0] * ppp).round().max(1.0) as usize;
         let fb_h = (launch.initial_inner_size[1] * ppp).round().max(1.0) as usize;
         let _ = SetWindowPos(
             hwnd,
             null_mut(),
-            x,
-            y,
+            phys_x,
+            phys_y,
             fb_w as i32,
             fb_h as i32,
             SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1250,7 +1298,16 @@ fn create_root_window(launch: &Sw2dLaunchConfig) -> Result<WindowState, String> 
         let _ = visible;
         (hwnd, fb_w, fb_h, ppp)
     };
-    let dib = DibSurface::new(fb_w, fb_h)?;
+    let dib = match DibSurface::new(fb_w, fb_h) {
+        Ok(d) => d,
+        Err(err) => {
+            // SAFETY: `hwnd` was created above and must be destroyed on error to avoid leaking.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(err);
+        }
+    };
     Ok(WindowState {
         id: ViewportId::ROOT,
         hwnd,
@@ -1266,8 +1323,28 @@ fn create_root_window(launch: &Sw2dLaunchConfig) -> Result<WindowState, String> 
         viewport_events: Vec::new(),
         focused: false,
         visible: !launch.start_minimized,
+        needs_present: true,
         title: launch.title.clone(),
     })
+}
+
+fn drain_pending_messages(msg: &mut MSG) -> bool {
+    // SAFETY: drains queued Win32 messages on the UI thread without blocking.
+    unsafe {
+        while PeekMessageW(msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            if msg.message == WM_QUIT {
+                HOST.with(|cell| {
+                    if let Some(host) = cell.borrow_mut().as_mut() {
+                        host.should_quit = true;
+                    }
+                });
+                return true;
+            }
+            TranslateMessage(msg);
+            DispatchMessageW(msg);
+        }
+    }
+    false
 }
 
 /// Initializes the layered Win32 root window and DIB FIRST, then constructs and runs
@@ -1279,6 +1356,7 @@ pub fn run<F>(launch: Sw2dLaunchConfig, make_app: F) -> Result<(), String>
 where
     F: FnOnce(&egui::Context) -> SteamPulseApp,
 {
+    ensure_per_monitor_dpi_aware();
     register_window_classes();
     let root = create_root_window(&launch)?;
     let root_hwnd = root.hwnd;
@@ -1290,13 +1368,14 @@ where
         *cell.borrow_mut() = Some(HostState {
             started_at: Instant::now(),
             store: SwTextureStore::default(),
+            pending_frees: Vec::new(),
             root,
             secondaries: HashMap::new(),
             hwnd_to_id,
             touched_secondaries: HashSet::new(),
             repaint_due: true,
             should_quit: false,
-            next_repaint_delay: Duration::from_secs(5),
+            next_repaint_delay: Duration::MAX,
         });
     });
 
@@ -1305,6 +1384,9 @@ where
     ctx.set_request_repaint_callback(|info| {
         let delay_ms = info.delay.as_millis().min(u128::from(u32::MAX)) as u64;
         NEXT_REPAINT_DELAY_MS.fetch_min(delay_ms, Ordering::SeqCst);
+        if IN_FRAME.load(Ordering::SeqCst) {
+            return;
+        }
         let hwnd = ROOT_HWND_ATOMIC.load(Ordering::SeqCst) as HWND;
         if !hwnd.is_null() {
             // SAFETY: Thread-safe Win32 message post to wake `GetMessageW`.
@@ -1359,7 +1441,9 @@ where
                 let _ = effective_ppp;
                 win.render_and_present(&host.store, &clipped);
             }
-            host.store.apply_free(&out.textures_delta);
+            // Defer secondary frees until after the root viewport finishes rasterizing this frame.
+            host.pending_frees
+                .extend(out.textures_delta.free.iter().copied());
             out.textures_delta.clear();
             for (vp_id, vp_out) in out.viewport_output {
                 host.next_repaint_delay = host.next_repaint_delay.min(vp_out.repaint_delay);
@@ -1373,6 +1457,7 @@ where
     let root_handle = Win32Handle(root_hwnd);
 
     let mut msg = MSG::default();
+    let mut consecutive_immediate: u8 = 0;
     loop {
         let should_run_frame = HOST.with(|cell| {
             cell.borrow()
@@ -1385,14 +1470,16 @@ where
                 let host = guard.as_mut().expect("sw2d HOST initialized");
                 host.repaint_due = false;
                 host.touched_secondaries.clear();
-                host.next_repaint_delay = Duration::from_secs(60);
+                host.next_repaint_delay = Duration::MAX;
                 host.root.zoom_factor = ctx.zoom_factor();
                 let infos = host.collect_viewport_infos();
                 let time_s = host.started_at.elapsed().as_secs_f64();
                 (host.root.take_raw_input(time_s, infos), host.root.zoom_factor)
             });
             let _ = zoom;
+            let close_requested = raw.viewport().close_requested();
 
+            IN_FRAME.store(true, Ordering::SeqCst);
             let mut out = ctx.run_ui(raw, |ui| {
                 let ui_ctx = ui.ctx().clone();
                 app.step_logic(&ui_ctx, &root_handle);
@@ -1401,7 +1488,7 @@ where
             handle_output_commands(&out.platform_output);
             let clipped = ctx.tessellate(out.shapes, out.pixels_per_point);
 
-            let (should_quit, delay) = HOST.with(|cell| {
+            let (should_quit, delay, repaint_now) = HOST.with(|cell| {
                 let mut guard = cell.borrow_mut();
                 let host = guard.as_mut().expect("sw2d HOST initialized");
                 host.store.apply_set(&out.textures_delta);
@@ -1409,17 +1496,30 @@ where
                 host.root.zoom_factor = ctx.zoom_factor();
                 host.root.render_and_present(&host.store, &clipped);
                 host.store.apply_free(&out.textures_delta);
+                for id in host.pending_frees.drain(..) {
+                    host.store.free_id(id);
+                }
                 out.textures_delta.clear();
+                let mut root_cancel_close = false;
                 for (vp_id, vp_out) in out.viewport_output {
+                    if vp_id == ViewportId::ROOT
+                        && vp_out.commands.contains(&ViewportCommand::CancelClose)
+                    {
+                        root_cancel_close = true;
+                    }
                     host.next_repaint_delay = host.next_repaint_delay.min(vp_out.repaint_delay);
                     apply_viewport_commands(host, vp_id, vp_out.commands);
+                }
+                if close_requested && !root_cancel_close {
+                    host.should_quit = true;
                 }
                 host.prune_untouched_secondaries();
                 if app.wants_quit() {
                     host.should_quit = true;
                 }
-                (host.should_quit, host.next_repaint_delay)
+                (host.should_quit, host.next_repaint_delay, host.repaint_due)
             });
+            IN_FRAME.store(false, Ordering::SeqCst);
 
             if should_quit {
                 break;
@@ -1430,18 +1530,39 @@ where
             } else {
                 delay
             };
-            if effective_delay.is_zero() {
+            if effective_delay.is_zero() || repaint_now {
+                if drain_pending_messages(&mut msg) {
+                    break;
+                }
+                if consecutive_immediate < 1 {
+                    consecutive_immediate += 1;
+                    HOST.with(|cell| {
+                        if let Some(host) = cell.borrow_mut().as_mut() {
+                            host.repaint_due = true;
+                        }
+                    });
+                    continue;
+                }
                 HOST.with(|cell| {
                     if let Some(host) = cell.borrow_mut().as_mut() {
-                        host.repaint_due = true;
+                        host.repaint_due = false;
                     }
                 });
-                continue;
-            }
-            let ms = effective_delay.as_millis().clamp(1, 60_000) as u32;
-            // SAFETY: arms a single wakeup timer for the next requested repaint.
-            unsafe {
-                let _ = SetTimer(root_hwnd, SW2D_REPAINT_TIMER_ID, ms, None);
+                // SAFETY: pace sustained animation at ~60 Hz so CPU stays bounded.
+                unsafe {
+                    let _ = SetTimer(root_hwnd, SW2D_REPAINT_TIMER_ID, 16, None);
+                }
+            } else if effective_delay == Duration::MAX {
+                // SAFETY: no repaint scheduled; disarm timer and wait purely in `GetMessageW`.
+                unsafe {
+                    let _ = KillTimer(root_hwnd, SW2D_REPAINT_TIMER_ID);
+                }
+            } else {
+                let ms = effective_delay.as_millis().clamp(1, 60_000) as u32;
+                // SAFETY: arms a single wakeup timer for the next requested repaint.
+                unsafe {
+                    let _ = SetTimer(root_hwnd, SW2D_REPAINT_TIMER_ID, ms, None);
+                }
             }
         }
 
@@ -1450,21 +1571,13 @@ where
         if got <= 0 {
             break;
         }
+        consecutive_immediate = 0;
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                if msg.message == WM_QUIT {
-                    HOST.with(|cell| {
-                        if let Some(host) = cell.borrow_mut().as_mut() {
-                            host.should_quit = true;
-                        }
-                    });
-                    break;
-                }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+        }
+        if drain_pending_messages(&mut msg) {
+            break;
         }
         let callback_ms = NEXT_REPAINT_DELAY_MS.swap(u64::MAX, Ordering::SeqCst);
         if callback_ms != u64::MAX {
@@ -1488,6 +1601,7 @@ where
     }
 
     ROOT_HWND_ATOMIC.store(0, Ordering::SeqCst);
+    IN_FRAME.store(false, Ordering::SeqCst);
     // Destroy all secondary windows and root window cleanly before dropping thread-local state.
     let hwnds: Vec<HWND> = HOST.with(|cell| {
         if let Some(host) = cell.borrow_mut().take() {

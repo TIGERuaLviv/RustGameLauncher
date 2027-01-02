@@ -476,6 +476,10 @@ impl SwTextureStore {
         }
     }
 
+    pub fn free_id(&mut self, id: TextureId) {
+        self.textures.remove(&id);
+    }
+
     pub fn apply_image_delta(&mut self, id: TextureId, delta: &ImageDelta) {
         let ImageData::Color(img) = &delta.image;
         let [iw, ih] = img.resolution();
