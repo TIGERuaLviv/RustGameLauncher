@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use egui::{ColorImage, TextureOptions, Vec2, ViewportCommand};
+use raw_window_handle::HasWindowHandle;
 use tracing::{info, warn};
 
 use crate::api::{SteamApi, SteamApiError};
@@ -64,6 +65,7 @@ pub struct SteamPulseApp {
     quick_peek_was_hidden: bool,
     no_tray: bool,
     really_quit: bool,
+    renderer_arg: Option<String>,
     updates: Option<std::sync::mpsc::Receiver<(PathBuf, std::fs::File)>>,
     initial_platform_applied: bool,
     pending_window_pos: Option<([i32; 2], Instant)>,
@@ -83,6 +85,19 @@ impl SteamPulseApp {
     pub fn with_updates(mut self, rx: std::sync::mpsc::Receiver<(PathBuf, std::fs::File)>) -> Self {
         self.updates = Some(rx);
         self
+    }
+
+    /// Preserves an explicit `--renderer <name>` CLI override across automatic update restarts.
+    #[must_use]
+    pub fn with_renderer_arg(mut self, arg: Option<String>) -> Self {
+        self.renderer_arg = arg;
+        self
+    }
+
+    /// Returns `true` after the user triggers an explicit quit.
+    #[must_use]
+    pub fn wants_quit(&self) -> bool {
+        self.really_quit
     }
 
     /// Returns a handle to the background worker's shared Tokio runtime, if running.
@@ -112,6 +127,9 @@ impl SteamPulseApp {
         child.env("STEAM_PULSE_RESTART_PARENT", std::process::id().to_string());
         if let Some(dir) = self.config_path.parent() {
             child.arg("--config-dir").arg(dir);
+        }
+        if let Some(renderer) = &self.renderer_arg {
+            child.arg("--renderer").arg(renderer);
         }
         if self.no_tray {
             child.arg("--no-tray");
@@ -229,6 +247,7 @@ impl SteamPulseApp {
             quick_peek_was_hidden: false,
             no_tray: deps.no_tray,
             really_quit: false,
+            renderer_arg: None,
             updates: None,
             initial_platform_applied: false,
             pending_window_pos: None,
@@ -247,15 +266,15 @@ impl SteamPulseApp {
         }
     }
 
-    fn toggle_quick_peek(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+    fn toggle_quick_peek(&mut self, ctx: &egui::Context, window: &dyn HasWindowHandle) {
         if self.ui_state.quick_peek_active {
-            self.exit_quick_peek(ctx, frame);
+            self.exit_quick_peek(ctx, window);
         } else {
             self.quick_peek_was_hidden = !self.window_visible;
             self.window_visible = true;
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             self.platform.set_quick_peek_active(
-                frame,
+                window,
                 ctx,
                 true,
                 self.ui_state.config.window_pin_mode,
@@ -265,12 +284,12 @@ impl SteamPulseApp {
         }
     }
 
-    fn exit_quick_peek(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+    fn exit_quick_peek(&mut self, ctx: &egui::Context, window: &dyn HasWindowHandle) {
         if !self.ui_state.quick_peek_active {
             return;
         }
         self.platform.set_quick_peek_active(
-            frame,
+            window,
             ctx,
             false,
             self.ui_state.config.window_pin_mode,
@@ -344,7 +363,7 @@ impl SteamPulseApp {
         }
     }
 
-    fn handle_tray_actions(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+    fn handle_tray_actions(&mut self, ctx: &egui::Context, window: &dyn HasWindowHandle) {
         for action in self.tray.poll_actions() {
             match action {
                 TrayAction::ToggleVisible => {
@@ -353,13 +372,13 @@ impl SteamPulseApp {
                     if self.window_visible {
                         let _ = self
                             .platform
-                            .apply_taskbar_visibility(frame, self.ui_state.config.show_in_taskbar);
+                            .apply_taskbar_visibility(window, self.ui_state.config.show_in_taskbar);
                         ctx.send_viewport_cmd(ViewportCommand::Focus);
                     }
                     self.sync_tray_state();
                 }
                 TrayAction::ToggleQuickPeek => {
-                    self.toggle_quick_peek(ctx, frame);
+                    self.toggle_quick_peek(ctx, window);
                 }
                 TrayAction::ToggleLayoutMode => {
                     self.ui_state.config.layout_mode = match self.ui_state.config.layout_mode {
@@ -379,11 +398,11 @@ impl SteamPulseApp {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     let _ = self
                         .platform
-                        .apply_taskbar_visibility(frame, self.ui_state.config.show_in_taskbar);
+                        .apply_taskbar_visibility(window, self.ui_state.config.show_in_taskbar);
                     if self.ui_state.config.window_pin_mode == WindowPinMode::PinToDesktop
                         && !self.ui_state.quick_peek_active
                     {
-                        self.platform.maintain_desktop_pin(frame);
+                        self.platform.maintain_desktop_pin(window);
                     } else {
                         ctx.send_viewport_cmd(ViewportCommand::Focus);
                     }
@@ -405,7 +424,7 @@ impl SteamPulseApp {
                     let entered_pin_desktop = mode == WindowPinMode::PinToDesktop
                         && self.ui_state.config.window_pin_mode != mode;
                     self.ui_state.config.window_pin_mode = mode;
-                    let _ = self.platform.apply_pin_mode(frame, ctx, mode);
+                    let _ = self.platform.apply_pin_mode(window, ctx, mode);
                     let _ = save_config_atomic(&self.config_path, &self.ui_state.config);
                     self.sync_tray_state();
                     if entered_pin_desktop {
@@ -449,7 +468,7 @@ impl SteamPulseApp {
         self.last_diagnostics_refresh = Some((Instant::now(), lang, cache_bytes));
     }
 
-    fn handle_worker_events(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+    fn handle_worker_events(&mut self, ctx: &egui::Context, window: &dyn HasWindowHandle) {
         let Some(worker) = &self.worker else {
             return;
         };
@@ -515,7 +534,7 @@ impl SteamPulseApp {
                 WorkerToUiEvent::Notification(notif) => {
                     if let Err(err) =
                         self.platform
-                            .send_desktop_notification(frame, &notif.title, &notif.body)
+                            .send_desktop_notification(window, &notif.title, &notif.body)
                     {
                         warn!("Desktop notification failed: {err}");
                     }
@@ -594,7 +613,7 @@ impl SteamPulseApp {
     fn handle_intents(
         &mut self,
         ctx: &egui::Context,
-        frame: &eframe::Frame,
+        window: &dyn HasWindowHandle,
         intents: Vec<UiIntent>,
     ) {
         let text = UiText::for_lang(self.ui_state.config.language);
@@ -722,7 +741,7 @@ impl SteamPulseApp {
                     self.ui_state.playtime_heatmap_mode = !self.ui_state.playtime_heatmap_mode;
                 }
                 UiIntent::ExitQuickPeek => {
-                    self.exit_quick_peek(ctx, frame);
+                    self.exit_quick_peek(ctx, window);
                 }
                 UiIntent::TriggerRefresh => {
                     if self.ui_state.config.epic_enabled {
@@ -735,7 +754,7 @@ impl SteamPulseApp {
                 UiIntent::CyclePinMode => {
                     let next = self.ui_state.config.window_pin_mode.cycle();
                     self.ui_state.config.window_pin_mode = next;
-                    let _ = self.platform.apply_pin_mode(frame, ctx, next);
+                    let _ = self.platform.apply_pin_mode(window, ctx, next);
                     let _ = save_config_atomic(&self.config_path, &self.ui_state.config);
                     self.sync_tray_state();
                     if next == crate::config::WindowPinMode::PinToDesktop {
@@ -773,7 +792,7 @@ impl SteamPulseApp {
                     self.ui_state.settings_window_pos = None;
                     self.settings_window_styled = false;
                     self.ui_state.settings_draft.clear_transient_state();
-                    self.sync_live_preview_vibrancy(frame);
+                    self.sync_live_preview_vibrancy(window);
                     self.sync_viewport_size(ctx);
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }
@@ -795,13 +814,13 @@ impl SteamPulseApp {
                     }
                     if let Err(err) = self
                         .platform
-                        .apply_taskbar_visibility(frame, normalized.show_in_taskbar)
+                        .apply_taskbar_visibility(window, normalized.show_in_taskbar)
                     {
                         warn!("Platform taskbar visibility update failed: {err}");
                     }
                     let use_dwm_panel_blur = normalized.enable_vibrancy
                         && normalized.widget_style == WidgetStyle::FrostedPanel;
-                    match self.platform.apply_vibrancy(frame, use_dwm_panel_blur) {
+                    match self.platform.apply_vibrancy(window, use_dwm_panel_blur) {
                         Ok(active) => self.ui_state.native_dwm_blur_active = active,
                         Err(err) => {
                             warn!("Platform vibrancy update failed: {err}");
@@ -811,11 +830,11 @@ impl SteamPulseApp {
                     self.last_applied_dwm_blur = Some(use_dwm_panel_blur);
                     let _ = self
                         .platform
-                        .apply_pin_mode(frame, ctx, normalized.window_pin_mode);
+                        .apply_pin_mode(window, ctx, normalized.window_pin_mode);
                     if self.last_applied_hotkey != Some(normalized.quick_peek_hotkey) {
                         if let Err(err) = self
                             .platform
-                            .configure_quick_peek_hotkey(frame, normalized.quick_peek_hotkey)
+                            .configure_quick_peek_hotkey(window, normalized.quick_peek_hotkey)
                         {
                             warn!("Failed to register Quick Peek hotkey: {err}");
                         }
@@ -1054,12 +1073,12 @@ impl SteamPulseApp {
         }
     }
 
-    fn sync_live_preview_vibrancy(&mut self, frame: &eframe::Frame) {
+    fn sync_live_preview_vibrancy(&mut self, window: &dyn HasWindowHandle) {
         let eff_cfg = self.ui_state.effective_config();
         let want_blur =
             eff_cfg.enable_vibrancy && eff_cfg.widget_style == WidgetStyle::FrostedPanel;
         if self.last_applied_dwm_blur != Some(want_blur) {
-            match self.platform.apply_vibrancy(frame, want_blur) {
+            match self.platform.apply_vibrancy(window, want_blur) {
                 Ok(active) => self.ui_state.native_dwm_blur_active = active,
                 Err(err) => {
                     warn!("Platform live-preview vibrancy update failed: {err}");
@@ -1069,27 +1088,20 @@ impl SteamPulseApp {
             self.last_applied_dwm_blur = Some(want_blur);
         }
     }
-}
 
-impl eframe::App for SteamPulseApp {
-    // MaxTextureSidePlugin caps `max_texture_side` to 2048 px across both root and settings
-    // viewports so shared glyph UVs remain valid without a 16,384 px font atlas.
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
-    }
-
-    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    /// Renderer-agnostic per-frame logic step shared by Glow (`eframe`) and opt-in `sw2d`.
+    pub fn step_logic(&mut self, ctx: &egui::Context, window: &dyn HasWindowHandle) {
         if !self.initial_platform_applied {
             // Strip ghost caption chrome and taskbar icon immediately on first frame.
             if let Err(err) = self
                 .platform
-                .apply_taskbar_visibility(frame, self.ui_state.config.show_in_taskbar)
+                .apply_taskbar_visibility(window, self.ui_state.config.show_in_taskbar)
             {
                 warn!("Platform taskbar visibility skipped: {err}");
             }
             let use_dwm_panel_blur = self.ui_state.config.enable_vibrancy
                 && self.ui_state.config.widget_style == WidgetStyle::FrostedPanel;
-            match self.platform.apply_vibrancy(frame, use_dwm_panel_blur) {
+            match self.platform.apply_vibrancy(window, use_dwm_panel_blur) {
                 Ok(active) => self.ui_state.native_dwm_blur_active = active,
                 Err(err) => {
                     warn!("Platform vibrancy skipped: {err}");
@@ -1099,10 +1111,10 @@ impl eframe::App for SteamPulseApp {
             self.last_applied_dwm_blur = Some(use_dwm_panel_blur);
             let _ = self
                 .platform
-                .apply_pin_mode(frame, ctx, self.ui_state.config.window_pin_mode);
+                .apply_pin_mode(window, ctx, self.ui_state.config.window_pin_mode);
             if let Err(err) = self
                 .platform
-                .configure_quick_peek_hotkey(frame, self.ui_state.config.quick_peek_hotkey)
+                .configure_quick_peek_hotkey(window, self.ui_state.config.quick_peek_hotkey)
             {
                 warn!("Initial Quick Peek hotkey registration failed: {err}");
             }
@@ -1113,17 +1125,17 @@ impl eframe::App for SteamPulseApp {
             }
             self.initial_platform_applied = true;
         } else {
-            self.sync_live_preview_vibrancy(frame);
+            self.sync_live_preview_vibrancy(window);
         }
 
         if self.platform.poll_quick_peek_triggered() {
-            self.toggle_quick_peek(ctx, frame);
+            self.toggle_quick_peek(ctx, window);
         }
 
         if self.ui_state.config.window_pin_mode == WindowPinMode::PinToDesktop
             && !self.ui_state.quick_peek_active
         {
-            self.platform.maintain_desktop_pin(frame);
+            self.platform.maintain_desktop_pin(window);
         }
 
         if self.ui_state.settings_open {
@@ -1137,7 +1149,7 @@ impl eframe::App for SteamPulseApp {
             }
         }
 
-        self.handle_tray_actions(ctx, frame);
+        self.handle_tray_actions(ctx, window);
         if self.window_visible {
             self.flush_pending_assets(ctx);
             let cfg = &self.ui_state.config;
@@ -1163,7 +1175,7 @@ impl eframe::App for SteamPulseApp {
                 && self.ui_state.config.epic_friends
                 && !self.ui_state.demo_mode,
         );
-        self.handle_worker_events(ctx, frame);
+        self.handle_worker_events(ctx, window);
         self.track_window_position(ctx);
         self.restart_if_ready(ctx);
 
@@ -1194,15 +1206,32 @@ impl eframe::App for SteamPulseApp {
         });
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    /// Renderer-agnostic per-frame UI step shared by Glow (`eframe`) and opt-in `sw2d`.
+    pub fn step_ui(&mut self, ui: &mut egui::Ui, window: &dyn HasWindowHandle) {
         self.ui_state.now_utc = Utc::now().timestamp();
         let intents = render_root_ui(ui, &mut self.ui_state);
         let ctx = ui.ctx().clone();
         if !intents.is_empty() {
-            self.handle_intents(&ctx, frame, intents);
+            self.handle_intents(&ctx, window, intents);
         }
-        self.sync_live_preview_vibrancy(frame);
+        self.sync_live_preview_vibrancy(window);
         self.sync_viewport_size(&ctx);
+    }
+}
+
+impl eframe::App for SteamPulseApp {
+    // MaxTextureSidePlugin caps `max_texture_side` to 2048 px across both root and settings
+    // viewports so shared glyph UVs remain valid without a 16,384 px font atlas.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.step_logic(ctx, frame);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.step_ui(ui, frame);
     }
 }
 

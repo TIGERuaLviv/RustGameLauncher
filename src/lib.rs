@@ -16,6 +16,7 @@ pub mod models;
 pub mod platform;
 pub mod steam_links;
 pub mod steam_local;
+pub mod sw2d;
 pub mod tray;
 pub mod ui;
 pub mod worker;

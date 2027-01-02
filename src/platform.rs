@@ -303,7 +303,8 @@ mod win {
         ShowWindow, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ERASEBKGND,
         WM_HOTKEY, WM_MOUSEACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCPAINT, WM_STYLECHANGING,
         WM_TIMER, WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_POPUP,
         WS_SYSMENU, WS_THICKFRAME,
     };
     use windows_sys::core::BOOL;
@@ -394,6 +395,16 @@ mod win {
         ) -> Result<bool, String> {
             let hwnd = extract_hwnd(window)?;
             self.ensure_subclass(hwnd);
+
+            // Opt-in sw2d layered windows use UpdateLayeredWindow(ULW_ALPHA) directly;
+            // applying SWCA blur or DwmEnableBlurBehindWindow interferes with per-pixel alpha.
+            // SAFETY: hwnd is a valid live Win32 window handle.
+            let is_layered = unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED) != 0 };
+            if is_layered {
+                apply_dwm_frame_attributes(hwnd, false);
+                reset_dwm_margins(hwnd);
+                return Ok(false);
+            }
 
             if enabled {
                 apply_dwm_frame_attributes(hwnd, true);

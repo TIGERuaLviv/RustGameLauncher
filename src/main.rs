@@ -19,6 +19,7 @@ use steam_pulse::config::{
 use steam_pulse::db::PulseDb;
 use steam_pulse::platform::{default_autostart_manager, default_window_platform};
 use steam_pulse::steam_links::OsLinkOpener;
+use steam_pulse::sw2d::RendererBackend;
 use steam_pulse::tray::{MockTrayController, SystemTrayController, TrayController};
 use steam_pulse::worker::perform_sync_once;
 use steam_pulse::{APP_NAME, APP_VERSION};
@@ -32,6 +33,7 @@ struct CliArgs {
     mock_store_url: Option<String>,
     mock_cdn_url: Option<String>,
     config_dir: Option<PathBuf>,
+    renderer: Option<String>,
     no_tray: bool,
     minimized: bool,
     sync_once: bool,
@@ -63,6 +65,9 @@ fn parse_args() -> Result<CliArgs, String> {
                 let p = it.next().ok_or("--config-dir requires a path")?;
                 out.config_dir = Some(PathBuf::from(p));
             }
+            "--renderer" => {
+                out.renderer = Some(it.next().ok_or("--renderer requires 'glow' or 'sw2d'")?);
+            }
             other => return Err(format!("Unknown argument: {other}")),
         }
     }
@@ -80,6 +85,7 @@ Options:
   --mock-api-url <URL>      Override Steam Web API base URL
   --mock-store-url <URL>    Override Steam Store API base URL
   --mock-cdn-url <URL>      Override Steam CDN base URL
+  --renderer <glow|sw2d>    Select rendering backend (default: glow; env: STEAM_PULSE_RENDERER)
   --no-tray                 Disable system tray icon
   --minimized               Start hidden to system tray
   --sync-once               Run a single headless sync, print JSON, and exit
@@ -126,6 +132,16 @@ fn main() -> eframe::Result<()> {
         print_help();
         return Ok(());
     }
+
+    let env_renderer = std::env::var("STEAM_PULSE_RENDERER").ok();
+    let renderer_backend =
+        match RendererBackend::resolve(args.renderer.as_deref(), env_renderer.as_deref()) {
+            Ok(backend) => backend,
+            Err(err) => {
+                eprintln!("error: {err}");
+                std::process::exit(2);
+            }
+        };
 
     if cfg!(debug_assertions) || args.sync_once || std::env::var_os("RUST_LOG").is_some() {
         let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -215,6 +231,46 @@ fn main() -> eframe::Result<()> {
     } else {
         [initial_w * scale, MIN_WINDOW_HEIGHT * scale]
     };
+
+    let build_params = AppBuildParams {
+        config_path,
+        db_path,
+        api,
+        startup_cfg: startup_cfg.clone(),
+        renderer_arg: args.renderer,
+        no_tray: args.no_tray,
+        start_in_demo: args.demo,
+        start_minimized: args.minimized,
+        #[cfg(windows)]
+        production,
+    };
+
+    if renderer_backend == RendererBackend::Sw2d {
+        #[cfg(windows)]
+        {
+            let launch = steam_pulse::sw2d::win_host::Sw2dLaunchConfig {
+                title: APP_NAME.to_owned(),
+                initial_inner_size: [initial_w * scale, initial_h * scale],
+                initial_pos: startup_cfg.window_pos,
+                show_in_taskbar: startup_cfg.show_in_taskbar,
+                start_minimized: args.minimized,
+            };
+            let sw_params = build_params.clone();
+            match steam_pulse::sw2d::win_host::run(launch, move |egui_ctx| {
+                build_app(egui_ctx, sw_params)
+            }) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    warn!("sw2d renderer failed to initialize, falling back to Glow: {err}");
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            warn!("sw2d window host is only available on Windows; falling back to Glow renderer");
+        }
+    }
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_inner_size([initial_w * scale, initial_h * scale])
@@ -236,81 +292,93 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    let no_tray = args.no_tray;
-    let start_in_demo = args.demo;
-    let start_minimized = args.minimized;
-
     eframe::run_native(
         APP_NAME,
         native_options,
-        Box::new(move |cc| {
-            let initial_cfg = startup_cfg;
-            let tray: Box<dyn TrayController> = if no_tray {
+        Box::new(move |cc| Ok(Box::new(build_app(&cc.egui_ctx, build_params)))),
+    )
+}
+
+#[derive(Clone)]
+struct AppBuildParams {
+    config_path: PathBuf,
+    db_path: PathBuf,
+    api: Arc<HttpSteamApi>,
+    startup_cfg: steam_pulse::config::AppConfig,
+    renderer_arg: Option<String>,
+    no_tray: bool,
+    start_in_demo: bool,
+    start_minimized: bool,
+    #[cfg(windows)]
+    production: bool,
+}
+
+fn build_app(egui_ctx: &egui::Context, params: AppBuildParams) -> SteamPulseApp {
+    let initial_cfg = params.startup_cfg;
+    let tray: Box<dyn TrayController> = if params.no_tray {
+        Box::new(MockTrayController::new())
+    } else {
+        let repaint_ctx = egui_ctx.clone();
+        let repaint_cb = Arc::new(move || repaint_ctx.request_repaint());
+        match SystemTrayController::new(
+            !params.start_minimized,
+            initial_cfg.window_pin_mode,
+            initial_cfg.layout_mode,
+            initial_cfg.language,
+            repaint_cb,
+        ) {
+            Ok(ctrl) => Box::new(ctrl),
+            Err(err) => {
+                warn!("System tray unavailable, continuing without tray: {err}");
                 Box::new(MockTrayController::new())
-            } else {
-                let repaint_ctx = cc.egui_ctx.clone();
-                let repaint_cb = Arc::new(move || repaint_ctx.request_repaint());
-                match SystemTrayController::new(
-                    !start_minimized,
-                    initial_cfg.window_pin_mode,
-                    initial_cfg.layout_mode,
-                    initial_cfg.language,
-                    repaint_cb,
-                ) {
-                    Ok(ctrl) => Box::new(ctrl),
-                    Err(err) => {
-                        warn!("System tray unavailable, continuing without tray: {err}");
-                        Box::new(MockTrayController::new())
+            }
+        }
+    };
+
+    #[cfg(windows)]
+    let update_client = steam_pulse::api::SteamApi::http_client(params.api.as_ref());
+    let deps = AppDependencies {
+        config_path: params.config_path,
+        db_path: params.db_path,
+        api: params.api,
+        link_opener: Arc::new(OsLinkOpener::new()),
+        autostart: default_autostart_manager(),
+        platform: default_window_platform(),
+        tray,
+        start_in_demo: params.start_in_demo,
+        start_minimized: params.start_minimized,
+        no_tray: params.no_tray,
+    };
+
+    let app = SteamPulseApp::new(egui_ctx, deps).with_renderer_arg(params.renderer_arg);
+    #[cfg(windows)]
+    if params.production && initial_cfg.auto_update {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = egui_ctx.clone();
+        if let (Some(rt), Some(client)) = (app.worker_runtime_handle(), update_client) {
+            rt.spawn(async move {
+                match updates::check_async(client).await {
+                    Ok(Some(update)) => {
+                        if tx.send(update).is_ok() {
+                            ctx.request_repaint();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => warn!("Update check failed: {err}"),
+                }
+            });
+        } else {
+            std::thread::spawn(move || match updates::check() {
+                Ok(Some(update)) => {
+                    if tx.send(update).is_ok() {
+                        ctx.request_repaint();
                     }
                 }
-            };
-
-            #[cfg(windows)]
-            let update_client = steam_pulse::api::SteamApi::http_client(api.as_ref());
-            let deps = AppDependencies {
-                config_path,
-                db_path,
-                api,
-                link_opener: Arc::new(OsLinkOpener::new()),
-                autostart: default_autostart_manager(),
-                platform: default_window_platform(),
-                tray,
-                start_in_demo,
-                start_minimized,
-                no_tray,
-            };
-
-            let app = SteamPulseApp::new(&cc.egui_ctx, deps);
-            #[cfg(windows)]
-            if production && initial_cfg.auto_update {
-                let (tx, rx) = std::sync::mpsc::channel();
-                let ctx = cc.egui_ctx.clone();
-                if let (Some(rt), Some(client)) = (app.worker_runtime_handle(), update_client) {
-                    rt.spawn(async move {
-                        match updates::check_async(client).await {
-                            Ok(Some(update)) => {
-                                if tx.send(update).is_ok() {
-                                    ctx.request_repaint();
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(err) => warn!("Update check failed: {err}"),
-                        }
-                    });
-                } else {
-                    std::thread::spawn(move || match updates::check() {
-                        Ok(Some(update)) => {
-                            if tx.send(update).is_ok() {
-                                ctx.request_repaint();
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => warn!("Update check failed: {err}"),
-                    });
-                }
-                return Ok(Box::new(app.with_updates(rx)));
-            }
-            Ok(Box::new(app))
-        }),
-    )
+                Ok(None) => {}
+                Err(err) => warn!("Update check failed: {err}"),
+            });
+        }
+        return app.with_updates(rx);
+    }
+    app
 }

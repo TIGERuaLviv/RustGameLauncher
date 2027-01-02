@@ -23,6 +23,35 @@ fn cli_version_prints_expected_string() {
     );
 }
 
+#[test]
+fn cli_help_mentions_renderer_flag_and_env() {
+    let bin = env!("CARGO_BIN_EXE_steam-pulse");
+    let output = Command::new(bin).arg("--help").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--renderer <glow|sw2d>"), "stdout: {stdout}");
+    assert!(stdout.contains("STEAM_PULSE_RENDERER"), "stdout: {stdout}");
+}
+
+#[test]
+fn cli_invalid_renderer_exits_with_code_2() {
+    let bin = env!("CARGO_BIN_EXE_steam-pulse");
+    let output = Command::new(bin)
+        .args(["--renderer", "invalid_backend"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid renderer backend"), "stderr: {stderr}");
+}
+
+#[test]
+fn cli_missing_renderer_value_exits_with_code_2() {
+    let bin = env!("CARGO_BIN_EXE_steam-pulse");
+    let output = Command::new(bin).arg("--renderer").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+}
+
 #[tokio::test]
 async fn cli_sync_once_prints_valid_dashboard_json_and_persists_db() {
     let server = MockServer::start().await;
