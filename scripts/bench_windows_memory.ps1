@@ -11,7 +11,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("Core", "GlowLayers", "Retention", "Sw2dOpt", "All")]
+    [ValidateSet("Core", "GlowLayers", "Retention", "Sw2dOpt", "GlowParity", "All")]
     [string]$Suite = "Core",
     [int]$Runs = 3,
     [int]$Seed = 42,
@@ -24,6 +24,7 @@ param(
     [double]$CpuWindowEndSecs = 24.0,
     [int]$TrayCycles = 10,
     [int]$SettingsCycles = 3,
+    [int]$AnimFrames = 40,
     [int]$CooldownSecs = 300,
     [int]$RunTimeoutSecs = 180,
     [int]$LongIdleSecs = 0,
@@ -37,8 +38,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-if ($Runs -lt 3 -and $Suite -ne "Retention") {
-    throw "-Runs must be >= 3 for statistically meaningful medians (except isolated Retention)."
+if ($Runs -lt 3 -and $Suite -ne "Retention" -and $Suite -ne "GlowParity") {
+    throw "-Runs must be >= 3 for statistically meaningful medians (except Retention/GlowParity)."
 }
 if ($CpuWindowEndSecs -le $CpuWindowStartSecs) {
     throw "-CpuWindowEndSecs must be greater than -CpuWindowStartSecs."
@@ -53,11 +54,16 @@ New-Item -ItemType Directory -Force -Path $runDir | Out-Null
 Write-Host "Output folder: $runDir"
 
 Write-Host "Building release binaries..."
-cargo build --release --locked --bin steam-pulse --example mem_layers --example mem_proto_sw2d
+$buildArgs = @("build", "--release", "--locked", "--bin", "steam-pulse", "--example", "mem_layers", "--example", "mem_proto_sw2d")
+if ($Suite -eq "GlowParity" -or $Suite -eq "All") {
+    $buildArgs += @("--example", "mem_glow_parity")
+}
+& cargo @buildArgs
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
 $layersExe = "target/release/examples/mem_layers.exe"
 $sw2dExe   = "target/release/examples/mem_proto_sw2d.exe"
+$parityExe = "target/release/examples/mem_glow_parity.exe"
 
 $coreVariants = @(
     @{ Name = "minimal_glow_16k";  Exe = $layersExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "minimal_glow_16k", "--width", "$Width", "--height", "$Height", "--transparent", "true", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--tray-cycles", "$TrayCycles") },
@@ -66,7 +72,7 @@ $coreVariants = @(
     @{ Name = "platform_vibrancy"; Exe = $layersExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "platform_vibrancy","--width", "$Width", "--height", "$Height", "--transparent", "true", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--tray-cycles", "$TrayCycles") },
     @{ Name = "compact_demo";      Exe = $layersExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "compact_demo",     "--width", "$Width", "--height", "$Height", "--transparent", "true", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--tray-cycles", "$TrayCycles") },
     @{ Name = "full_demo";         Exe = $layersExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo",        "--width", "$Width", "--height", "$Height", "--transparent", "true", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--tray-cycles", "$TrayCycles") },
-    @{ Name = "sw2d_full_demo";    Exe = $sw2dExe;   Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo",        "--mode", "simd_all", "--with-textures", "--width", "$Width", "--height", "$Height", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--tray-cycles", "$TrayCycles") }
+    @{ Name = "sw2d_full_demo";    Exe = $sw2dExe;   Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo",        "--mode", "simd_all", "--with-textures", "--width", "$Width", "--height", "$Height", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--anim-frames", "$AnimFrames", "--tray-cycles", "$TrayCycles") }
 )
 
 $glowLayerVariants = @(
@@ -89,12 +95,25 @@ $retentionVariants = @(
 )
 
 $sw2dOptVariants = @(
-    @{ Name = "sw2d_scalar_tex";      Exe = $sw2dExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo", "--mode", "scalar",      "--with-textures", "--width", "$Width", "--height", "$Height", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--tray-cycles", "$TrayCycles") },
-    @{ Name = "sw2d_simd_tex";        Exe = $sw2dExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo", "--mode", "simd",        "--with-textures", "--width", "$Width", "--height", "$Height", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--tray-cycles", "$TrayCycles") },
-    @{ Name = "sw2d_simd_dirty_tex";  Exe = $sw2dExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo", "--mode", "simd_dirty",  "--with-textures", "--width", "$Width", "--height", "$Height", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--tray-cycles", "$TrayCycles") },
-    @{ Name = "sw2d_simd_static_tex"; Exe = $sw2dExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo", "--mode", "simd_static", "--with-textures", "--width", "$Width", "--height", "$Height", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--tray-cycles", "$TrayCycles") },
-    @{ Name = "sw2d_simd_all_tex";    Exe = $sw2dExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo", "--mode", "simd_all",    "--with-textures", "--width", "$Width", "--height", "$Height", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--tray-cycles", "$TrayCycles") }
+    @{ Name = "sw2d_scalar_tex";      Exe = $sw2dExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo", "--mode", "scalar",      "--with-textures", "--width", "$Width", "--height", "$Height", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--anim-frames", "$AnimFrames", "--tray-cycles", "$TrayCycles") },
+    @{ Name = "sw2d_simd_tex";        Exe = $sw2dExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo", "--mode", "simd",        "--with-textures", "--width", "$Width", "--height", "$Height", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--anim-frames", "$AnimFrames", "--tray-cycles", "$TrayCycles") },
+    @{ Name = "sw2d_simd_dirty_tex";  Exe = $sw2dExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo", "--mode", "simd_dirty",  "--with-textures", "--width", "$Width", "--height", "$Height", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--anim-frames", "$AnimFrames", "--tray-cycles", "$TrayCycles") },
+    @{ Name = "sw2d_simd_static_tex"; Exe = $sw2dExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo", "--mode", "simd_static", "--with-textures", "--width", "$Width", "--height", "$Height", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--anim-frames", "$AnimFrames", "--tray-cycles", "$TrayCycles") },
+    @{ Name = "sw2d_simd_all_tex";    Exe = $sw2dExe; Timeout = $RunTimeoutSecs; Args = @("--variant", "full_demo", "--mode", "simd_all",    "--with-textures", "--width", "$Width", "--height", "$Height", "--target-hz", "$TargetHz", "--warmup-secs", "$WarmupSecs", "--duration-secs", "$DurationSecs", "--anim-frames", "$AnimFrames", "--tray-cycles", "$TrayCycles") }
 )
+
+if ($Suite -eq "GlowParity" -or $Suite -eq "All") {
+    $parityDir = Join-Path $runDir "glow_parity"
+    $parityJson = Join-Path $runDir "glow_parity.json"
+    Write-Host "Running Glow vs sw2d parity suite -> $parityDir ..."
+    & $parityExe --dump-dir $parityDir --json-out $parityJson
+    if ($LASTEXITCODE -ne 0) { throw "mem_glow_parity.exe failed with exit code $LASTEXITCODE" }
+}
+
+if ($Suite -eq "GlowParity") {
+    Write-Host "GlowParity suite completed. Output: $runDir"
+    exit 0
+}
 
 $variants = switch ($Suite) {
     "Core"       { $coreVariants }
@@ -214,6 +233,29 @@ try {
             $postPresentLat = Get-Median ([double[]]$data.cycles.tray_restore_post_present_ms)
         }
 
+        $coldUiMs = $null; $coldRasterMs = $null; $coldPresMs = $null
+        $steadyUiMs = $null; $steadyRasterMs = $null; $steadyPresMs = $null
+        $animP95UiMs = $null; $animP95RasterMs = $null; $animP95PresMs = $null
+        $mipExtraBytes = $null
+        if ($data.PSObject.Properties["cold_timings"] -and $data.cold_timings) {
+            $coldUiMs = $data.cold_timings.ui_prep_ms
+            $coldRasterMs = $data.cold_timings.raster_ms
+            $coldPresMs = $data.cold_timings.present_ms
+        }
+        if ($data.PSObject.Properties["median_steady_ui_prep_ms"]) {
+            $steadyUiMs = $data.median_steady_ui_prep_ms
+            $steadyRasterMs = $data.median_steady_raster_ms
+            $steadyPresMs = $data.median_steady_present_ms
+        }
+        if ($data.PSObject.Properties["anim_p95_ui_prep_ms"]) {
+            $animP95UiMs = $data.anim_p95_ui_prep_ms
+            $animP95RasterMs = $data.anim_p95_raster_ms
+            $animP95PresMs = $data.anim_p95_present_ms
+        }
+        if ($data.PSObject.Properties["texture_memory"] -and $data.texture_memory) {
+            $mipExtraBytes = $data.texture_memory.mip_extra_bytes
+        }
+
         $results.Add([PSCustomObject]@{
             Variant            = $name
             Run                = $runId
@@ -225,6 +267,16 @@ try {
             IdleCpuPct         = $idleCpuPct
             RestoreUiMs        = $uiLat
             RestorePostPresMs  = $postPresentLat
+            ColdUiMs           = $coldUiMs
+            ColdRasterMs       = $coldRasterMs
+            ColdPresMs         = $coldPresMs
+            SteadyUiMs         = $steadyUiMs
+            SteadyRasterMs     = $steadyRasterMs
+            SteadyPresMs       = $steadyPresMs
+            AnimP95UiMs        = $animP95UiMs
+            AnimP95RasterMs    = $animP95RasterMs
+            AnimP95PresMs      = $animP95PresMs
+            MipExtraBytes      = $mipExtraBytes
             SteadyFrames       = $data.steady_frames
         })
     }
@@ -256,6 +308,34 @@ foreach ($v in $variants) {
     $ppl = Get-Median ([double[]]($rows | Where-Object { $null -ne $_.RestorePostPresMs } | ForEach-Object { $_.RestorePostPresMs }))
     $fmt = { param($x) if ($null -eq $x) { "N/A" } else { "{0:F2}" -f $x } }
     Write-Host ("| {0} | {1} | {2} | {3} | {4} | {5} | {6} | {7} | {8} |" -f $v.Name, (& $fmt $hz), (& $fmt $pws), (& $fmt $tws), (& $fmt $cmt), (& $fmt $rst), (& $fmt $cpu), (& $fmt $uil), (& $fmt $ppl))
+}
+
+$sw2dRows = @($results | Where-Object { $null -ne $_.ColdRasterMs })
+if ($sw2dRows.Count -gt 0) {
+    Write-Host ""
+    Write-Host "### Separated sw2d timings & mipmap memory"
+    Write-Host "| Variant | Cold UI/Rast/Pres (ms) | Steady UI/Rast/Pres (ms) | Anim p95 UI/Rast/Pres (ms) | Mip Extra (KiB) |"
+    Write-Host "|---|---:|---:|---:|---:|"
+    $seenSw = @{}
+    foreach ($v in $variants) {
+        if ($seenSw.ContainsKey($v.Name)) { continue }
+        $rows = @($sw2dRows | Where-Object { $_.Variant -eq $v.Name })
+        if ($rows.Count -eq 0) { continue }
+        $seenSw[$v.Name] = $true
+        $cui = Get-Median ([double[]]($rows | ForEach-Object { $_.ColdUiMs }))
+        $cra = Get-Median ([double[]]($rows | ForEach-Object { $_.ColdRasterMs }))
+        $cpr = Get-Median ([double[]]($rows | ForEach-Object { $_.ColdPresMs }))
+        $sui = Get-Median ([double[]]($rows | ForEach-Object { $_.SteadyUiMs }))
+        $sra = Get-Median ([double[]]($rows | ForEach-Object { $_.SteadyRasterMs }))
+        $spr = Get-Median ([double[]]($rows | ForEach-Object { $_.SteadyPresMs }))
+        $aui = Get-Median ([double[]]($rows | ForEach-Object { $_.AnimP95UiMs }))
+        $ara = Get-Median ([double[]]($rows | ForEach-Object { $_.AnimP95RasterMs }))
+        $apr = Get-Median ([double[]]($rows | ForEach-Object { $_.AnimP95PresMs }))
+        $mip = Get-Median ([double[]]($rows | Where-Object { $null -ne $_.MipExtraBytes } | ForEach-Object { $_.MipExtraBytes / 1024.0 }))
+        $fmt3 = { param($a,$b,$c) "{0:F2} / {1:F2} / {2:F2}" -f $a, $b, $c }
+        $fmt1 = { param($x) if ($null -eq $x) { "N/A" } else { "{0:F1}" -f $x } }
+        Write-Host ("| {0} | {1} | {2} | {3} | {4} |" -f $v.Name, (& $fmt3 $cui $cra $cpr), (& $fmt3 $sui $sra $spr), (& $fmt3 $aui $ara $apr), (& $fmt1 $mip))
+    }
 }
 
 $summaryPath = Join-Path $runDir "summary.json"
